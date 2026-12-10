@@ -32,6 +32,16 @@ var (
 	rot8Vec16  = [16]uint32{8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8}
 	rot7Vec16  = [16]uint32{7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7}
 	inc16Vec16 = [16]uint32{16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16}
+	ivPair8    = [8]uint32{
+		0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+		0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+	}
+	ivQuad16 = [16]uint32{
+		0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+		0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+		0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+		0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+	}
 )
 
 func gRowStepAVX512(a, b, c, d, mx, my, r16, r12, r8, r7 archsimd.Uint32x4) (archsimd.Uint32x4, archsimd.Uint32x4, archsimd.Uint32x4, archsimd.Uint32x4) {
@@ -400,57 +410,45 @@ func compressChunkBlocksAVX512(cv *[8]uint32, blocks []byte, counter uint64, fla
 
 // -----------------------------------------------------------------------------
 // 256-bit AVX-512VL row-wise pair kernels (2 chunks, 2 parents)
+//
+// Go 1.27 lowers 256-bit VEX ops (VPADDD/VPXOR/VSHUFPS) to Y0..Y14 (15 usable
+// YMM registers), so folding the rotation count vectors directly into EVEX
+// VPRORVD memory operands and keeping rounds in a 7-iteration loop prevents
+// cross-round message-schedule hoisting and keeps pair kernels spill-free.
 // -----------------------------------------------------------------------------
 
-func gRowStepPairAVX512(a, b, c, d, mx, my, r16, r12, r8, r7 archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
+func gRowStepPairAVX512(a, b, c, d, mx, my archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
 	a = a.Add(mx).Add(b)
-	d = d.Xor(a).RotateRight(r16)
+	d = d.Xor(a).RotateRight(archsimd.LoadUint32x8Array(&rot16Vec8))
 	c = c.Add(d)
-	b = b.Xor(c).RotateRight(r12)
+	b = b.Xor(c).RotateRight(archsimd.LoadUint32x8Array(&rot12Vec8))
 	a = a.Add(my).Add(b)
-	d = d.Xor(a).RotateRight(r8)
+	d = d.Xor(a).RotateRight(archsimd.LoadUint32x8Array(&rot8Vec8))
 	c = c.Add(d)
-	b = b.Xor(c).RotateRight(r7)
+	b = b.Xor(c).RotateRight(archsimd.LoadUint32x8Array(&rot7Vec8))
 	return a, b, c, d
 }
 
-func gRowColPairAVX512(a, b, c, d, mx, my, r16, r12, r8, r7 archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
-	a, b, c, d = gRowStepPairAVX512(a, b, c, d, mx, my, r16, r12, r8, r7)
+func gRowColPairAVX512(a, b, c, d, mx, my archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
+	a, b, c, d = gRowStepPairAVX512(a, b, c, d, mx, my)
 	return a.PermuteScalarsGrouped(3, 0, 1, 2), b, c.PermuteScalarsGrouped(1, 2, 3, 0), d.PermuteScalarsGrouped(2, 3, 0, 1)
 }
 
-func gRowDiagPairAVX512(a, b, c, d, mx, my, r16, r12, r8, r7 archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
-	a, b, c, d = gRowStepPairAVX512(a, b, c, d, mx, my, r16, r12, r8, r7)
+func gRowDiagPairAVX512(a, b, c, d, mx, my archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
+	a, b, c, d = gRowStepPairAVX512(a, b, c, d, mx, my)
 	return a.PermuteScalarsGrouped(1, 2, 3, 0), b, c.PermuteScalarsGrouped(3, 0, 1, 2), d.PermuteScalarsGrouped(2, 3, 0, 1)
 }
 
 func roundsRowPairAVX512(a, b, c, d, m0, m1, m2, m3 archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
-	r16 := archsimd.LoadUint32x8Array(&rot16Vec8)
-	r12 := archsimd.LoadUint32x8Array(&rot12Vec8)
-	r8 := archsimd.LoadUint32x8Array(&rot8Vec8)
-	r7 := archsimd.LoadUint32x8Array(&rot7Vec8)
 	m0, m1, m2, m3 = initMsgRowPairAVX2(m0, m1, m2, m3)
 
-	a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-	a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-	m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-	a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-	a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-	m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-	a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-	a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-	m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-	a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-	a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-	m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-	a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-	a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-	m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-	a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-	a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-	m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-	a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-	a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
+	for r := range 7 {
+		a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1)
+		a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3)
+		if r < 6 {
+			m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
+		}
+	}
 	return a, b, c, d
 }
 
@@ -459,11 +457,6 @@ func compressChunkPairAVX512(cvs *[2][8]uint32, buf []byte, key *[8]uint32, coun
 
 	a := dup128To256(archsimd.LoadUint32x4(key[0:4]))
 	b := dup128To256(archsimd.LoadUint32x4(key[4:8]))
-	ivVec := dup128To256(archsimd.LoadUint32x4Array(&iv4))
-	r16 := archsimd.LoadUint32x8Array(&rot16Vec8)
-	r12 := archsimd.LoadUint32x8Array(&rot12Vec8)
-	r8 := archsimd.LoadUint32x8Array(&rot8Vec8)
-	r7 := archsimd.LoadUint32x8Array(&rot7Vec8)
 
 	var dMid archsimd.Uint32x8
 	dMid = dMid.SetLo(makeRow3AVX(counter, BlockSize, flags))
@@ -482,29 +475,16 @@ func compressChunkPairAVX512(cvs *[2][8]uint32, buf []byte, key *[8]uint32, coun
 		m3 := loadPair256(p[48:64], p[ChunkSize+48:ChunkSize+64])
 		p = p[BlockSize:]
 
-		c := ivVec
+		c := archsimd.LoadUint32x8Array(&ivPair8)
 		m0, m1, m2, m3 = initMsgRowPairAVX2(m0, m1, m2, m3)
 
-		a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-		a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-		m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-		a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-		a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-		m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-		a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-		a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-		m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-		a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-		a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-		m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-		a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-		a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-		m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-		a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-		a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
-		m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
-		a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
-		a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3, r16, r12, r8, r7)
+		for r := range 7 {
+			a, b, c, d = gRowColPairAVX512(a, b, c, d, m0, m1)
+			a, b, c, d = gRowDiagPairAVX512(a, b, c, d, m2, m3)
+			if r < 6 {
+				m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
+			}
+		}
 
 		a = a.Xor(c)
 		b = b.Xor(d)
@@ -661,7 +641,6 @@ func compressChunkQuadAVX512(cvs *[4][8]uint32, p0, p1, p2, p3 []byte, key *[8]u
 
 	a := dup128To512(archsimd.LoadUint32x4(key[0:4]))
 	b := dup128To512(archsimd.LoadUint32x4(key[4:8]))
-	ivVec := dup128To512(archsimd.LoadUint32x4Array(&iv4))
 	r16 := archsimd.LoadUint32x16Array(&rot16Vec16)
 	r12 := archsimd.LoadUint32x16Array(&rot12Vec16)
 	r8 := archsimd.LoadUint32x16Array(&rot8Vec16)
@@ -685,7 +664,7 @@ func compressChunkQuadAVX512(cvs *[4][8]uint32, p0, p1, p2, p3 []byte, key *[8]u
 		m2 = m2.SetLo(loadPair256(b0[off+32:off+48], b1[off+32:off+48])).SetHi(loadPair256(b2[off+32:off+48], b3[off+32:off+48]))
 		m3 = m3.SetLo(loadPair256(b0[off+48:off+64], b1[off+48:off+64])).SetHi(loadPair256(b2[off+48:off+64], b3[off+48:off+64]))
 
-		c := ivVec
+		c := archsimd.LoadUint32x16Array(&ivQuad16)
 		m0, m1, m2, m3 = initMsgRow4AVX512(m0, m1, m2, m3)
 
 		a, b, c, d = gRowCol4AVX512(a, b, c, d, m0, m1, r16, r12, r8, r7)
@@ -727,269 +706,6 @@ func compressChunkQuadAVX512(cvs *[4][8]uint32, p0, p1, p2, p3 []byte, key *[8]u
 }
 
 // -----------------------------------------------------------------------------
-// 8-way AVX-512VL YMM kernels (32 YMM registers + VPRORVD, zero state spills)
-// -----------------------------------------------------------------------------
-
-func g8AVX512(a, b, c, d archsimd.Uint32x8, mx, my *[8]uint32, r16, r12, r8, r7 archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
-	a = a.Add(archsimd.LoadUint32x8Array(mx)).Add(b)
-	d = d.Xor(a).RotateRight(r16)
-	c = c.Add(d)
-	b = b.Xor(c).RotateRight(r12)
-	a = a.Add(archsimd.LoadUint32x8Array(my)).Add(b)
-	d = d.Xor(a).RotateRight(r8)
-	c = c.Add(d)
-	b = b.Xor(c).RotateRight(r7)
-	return a, b, c, d
-}
-
-func compressChunks8AVX512WithScratch(cvs *[8][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32, sc *avx512Scratch) {
-	_ = buf[8*ChunkSize-1]
-
-	v0 := archsimd.BroadcastUint32x8(key[0])
-	v1 := archsimd.BroadcastUint32x8(key[1])
-	v2 := archsimd.BroadcastUint32x8(key[2])
-	v3 := archsimd.BroadcastUint32x8(key[3])
-	v4 := archsimd.BroadcastUint32x8(key[4])
-	v5 := archsimd.BroadcastUint32x8(key[5])
-	v6 := archsimd.BroadcastUint32x8(key[6])
-	v7 := archsimd.BroadcastUint32x8(key[7])
-
-	ctrLo, ctrHi := counters8(counter)
-	r16 := archsimd.LoadUint32x8Array(&rot16Vec8)
-	r12 := archsimd.LoadUint32x8Array(&rot12Vec8)
-	r8 := archsimd.LoadUint32x8Array(&rot8Vec8)
-	r7 := archsimd.LoadUint32x8Array(&rot7Vec8)
-	mv := &sc.mv8
-	p := buf
-	for blk := range 16 {
-		_ = p[7*ChunkSize+63]
-		for q := range 4 {
-			o := q * 16
-			r0 := loadPair256(p[0*ChunkSize+o:0*ChunkSize+o+16], p[4*ChunkSize+o:4*ChunkSize+o+16])
-			r1 := loadPair256(p[1*ChunkSize+o:1*ChunkSize+o+16], p[5*ChunkSize+o:5*ChunkSize+o+16])
-			r2 := loadPair256(p[2*ChunkSize+o:2*ChunkSize+o+16], p[6*ChunkSize+o:6*ChunkSize+o+16])
-			r3 := loadPair256(p[3*ChunkSize+o:3*ChunkSize+o+16], p[7*ChunkSize+o:7*ChunkSize+o+16])
-			storeTransposed4x8AVX2((*[4][8]uint32)(mv[q*4:q*4+4]), r0, r1, r2, r3)
-		}
-		p = p[BlockSize:]
-
-		f := flags
-		if blk == 0 {
-			f |= FlagChunkStart
-		}
-		if blk == 15 {
-			f |= FlagChunkEnd
-		}
-
-		v8 := archsimd.LoadUint32x8Array(&iv0Vec8)
-		v9 := archsimd.LoadUint32x8Array(&iv1Vec8)
-		v10 := archsimd.LoadUint32x8Array(&iv2Vec8)
-		v11 := archsimd.LoadUint32x8Array(&iv3Vec8)
-		v12 := ctrLo
-		v13 := ctrHi
-		v14 := archsimd.LoadUint32x8Array(&blockLenVec8)
-		v15 := archsimd.BroadcastUint32x8(f)
-
-		// Round 0
-		v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[0], &mv[1], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[2], &mv[3], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[4], &mv[5], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[6], &mv[7], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[8], &mv[9], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[10], &mv[11], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[12], &mv[13], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[14], &mv[15], r16, r12, r8, r7)
-
-		// Round 1
-		v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[2], &mv[6], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[3], &mv[10], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[7], &mv[0], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[4], &mv[13], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[1], &mv[11], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[12], &mv[5], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[9], &mv[14], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[15], &mv[8], r16, r12, r8, r7)
-
-		// Round 2
-		v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[3], &mv[4], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[10], &mv[12], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[13], &mv[2], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[7], &mv[14], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[6], &mv[5], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[9], &mv[0], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[11], &mv[15], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[8], &mv[1], r16, r12, r8, r7)
-
-		// Round 3
-		v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[10], &mv[7], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[12], &mv[9], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[14], &mv[3], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[13], &mv[15], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[4], &mv[0], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[11], &mv[2], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[5], &mv[8], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[1], &mv[6], r16, r12, r8, r7)
-
-		// Round 4
-		v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[12], &mv[13], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[9], &mv[11], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[15], &mv[10], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[14], &mv[8], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[7], &mv[2], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[5], &mv[3], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[0], &mv[1], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[6], &mv[4], r16, r12, r8, r7)
-
-		// Round 5
-		v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[9], &mv[14], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[11], &mv[5], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[8], &mv[12], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[15], &mv[1], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[13], &mv[3], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[0], &mv[10], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[2], &mv[6], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[4], &mv[7], r16, r12, r8, r7)
-
-		// Round 6
-		v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[11], &mv[15], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[5], &mv[0], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[1], &mv[9], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[8], &mv[6], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[14], &mv[10], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[2], &mv[12], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[3], &mv[4], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[7], &mv[13], r16, r12, r8, r7)
-
-		v0 = v0.Xor(v8)
-		v1 = v1.Xor(v9)
-		v2 = v2.Xor(v10)
-		v3 = v3.Xor(v11)
-		v4 = v4.Xor(v12)
-		v5 = v5.Xor(v13)
-		v6 = v6.Xor(v14)
-		v7 = v7.Xor(v15)
-	}
-
-	o0, o1, o2, o3, o4, o5, o6, o7 := transpose8AVX2(v0, v1, v2, v3, v4, v5, v6, v7)
-	o0.StoreArray(&cvs[0])
-	o1.StoreArray(&cvs[1])
-	o2.StoreArray(&cvs[2])
-	o3.StoreArray(&cvs[3])
-	o4.StoreArray(&cvs[4])
-	o5.StoreArray(&cvs[5])
-	o6.StoreArray(&cvs[6])
-	o7.StoreArray(&cvs[7])
-}
-
-func compressParents8OutAVX512WithScratch(out *[8][8]uint32, in *[16][8]uint32, key *[8]uint32, flags uint32, sc *avx512Scratch) {
-	mv := &sc.mv8
-	loadTransposed8ParentsAVX2(mv, in)
-
-	v0 := archsimd.BroadcastUint32x8(key[0])
-	v1 := archsimd.BroadcastUint32x8(key[1])
-	v2 := archsimd.BroadcastUint32x8(key[2])
-	v3 := archsimd.BroadcastUint32x8(key[3])
-	v4 := archsimd.BroadcastUint32x8(key[4])
-	v5 := archsimd.BroadcastUint32x8(key[5])
-	v6 := archsimd.BroadcastUint32x8(key[6])
-	v7 := archsimd.BroadcastUint32x8(key[7])
-	v8 := archsimd.LoadUint32x8Array(&iv0Vec8)
-	v9 := archsimd.LoadUint32x8Array(&iv1Vec8)
-	v10 := archsimd.LoadUint32x8Array(&iv2Vec8)
-	v11 := archsimd.LoadUint32x8Array(&iv3Vec8)
-	var v12, v13 archsimd.Uint32x8
-	v14 := archsimd.LoadUint32x8Array(&blockLenVec8)
-	v15 := archsimd.BroadcastUint32x8(flags | FlagParent)
-	r16 := archsimd.LoadUint32x8Array(&rot16Vec8)
-	r12 := archsimd.LoadUint32x8Array(&rot12Vec8)
-	r8 := archsimd.LoadUint32x8Array(&rot8Vec8)
-	r7 := archsimd.LoadUint32x8Array(&rot7Vec8)
-
-	// Round 0
-	v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[0], &mv[1], r16, r12, r8, r7)
-	v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[2], &mv[3], r16, r12, r8, r7)
-	v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[4], &mv[5], r16, r12, r8, r7)
-	v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[6], &mv[7], r16, r12, r8, r7)
-	v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[8], &mv[9], r16, r12, r8, r7)
-	v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[10], &mv[11], r16, r12, r8, r7)
-	v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[12], &mv[13], r16, r12, r8, r7)
-	v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[14], &mv[15], r16, r12, r8, r7)
-
-	// Round 1
-	v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[2], &mv[6], r16, r12, r8, r7)
-	v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[3], &mv[10], r16, r12, r8, r7)
-	v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[7], &mv[0], r16, r12, r8, r7)
-	v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[4], &mv[13], r16, r12, r8, r7)
-	v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[1], &mv[11], r16, r12, r8, r7)
-	v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[12], &mv[5], r16, r12, r8, r7)
-	v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[9], &mv[14], r16, r12, r8, r7)
-	v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[15], &mv[8], r16, r12, r8, r7)
-
-	// Round 2
-	v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[3], &mv[4], r16, r12, r8, r7)
-	v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[10], &mv[12], r16, r12, r8, r7)
-	v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[13], &mv[2], r16, r12, r8, r7)
-	v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[7], &mv[14], r16, r12, r8, r7)
-	v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[6], &mv[5], r16, r12, r8, r7)
-	v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[9], &mv[0], r16, r12, r8, r7)
-	v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[11], &mv[15], r16, r12, r8, r7)
-	v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[8], &mv[1], r16, r12, r8, r7)
-
-	// Round 3
-	v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[10], &mv[7], r16, r12, r8, r7)
-	v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[12], &mv[9], r16, r12, r8, r7)
-	v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[14], &mv[3], r16, r12, r8, r7)
-	v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[13], &mv[15], r16, r12, r8, r7)
-	v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[4], &mv[0], r16, r12, r8, r7)
-	v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[11], &mv[2], r16, r12, r8, r7)
-	v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[5], &mv[8], r16, r12, r8, r7)
-	v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[1], &mv[6], r16, r12, r8, r7)
-
-	// Round 4
-	v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[12], &mv[13], r16, r12, r8, r7)
-	v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[9], &mv[11], r16, r12, r8, r7)
-	v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[15], &mv[10], r16, r12, r8, r7)
-	v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[14], &mv[8], r16, r12, r8, r7)
-	v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[7], &mv[2], r16, r12, r8, r7)
-	v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[5], &mv[3], r16, r12, r8, r7)
-	v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[0], &mv[1], r16, r12, r8, r7)
-	v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[6], &mv[4], r16, r12, r8, r7)
-
-	// Round 5
-	v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[9], &mv[14], r16, r12, r8, r7)
-	v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[11], &mv[5], r16, r12, r8, r7)
-	v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[8], &mv[12], r16, r12, r8, r7)
-	v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[15], &mv[1], r16, r12, r8, r7)
-	v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[13], &mv[3], r16, r12, r8, r7)
-	v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[0], &mv[10], r16, r12, r8, r7)
-	v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[2], &mv[6], r16, r12, r8, r7)
-	v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[4], &mv[7], r16, r12, r8, r7)
-
-	// Round 6
-	v0, v4, v8, v12 = g8AVX512(v0, v4, v8, v12, &mv[11], &mv[15], r16, r12, r8, r7)
-	v1, v5, v9, v13 = g8AVX512(v1, v5, v9, v13, &mv[5], &mv[0], r16, r12, r8, r7)
-	v2, v6, v10, v14 = g8AVX512(v2, v6, v10, v14, &mv[1], &mv[9], r16, r12, r8, r7)
-	v3, v7, v11, v15 = g8AVX512(v3, v7, v11, v15, &mv[8], &mv[6], r16, r12, r8, r7)
-	v0, v5, v10, v15 = g8AVX512(v0, v5, v10, v15, &mv[14], &mv[10], r16, r12, r8, r7)
-	v1, v6, v11, v12 = g8AVX512(v1, v6, v11, v12, &mv[2], &mv[12], r16, r12, r8, r7)
-	v2, v7, v8, v13 = g8AVX512(v2, v7, v8, v13, &mv[3], &mv[4], r16, r12, r8, r7)
-	v3, v4, v9, v14 = g8AVX512(v3, v4, v9, v14, &mv[7], &mv[13], r16, r12, r8, r7)
-
-	o0, o1, o2, o3, o4, o5, o6, o7 := transpose8AVX2(
-		v0.Xor(v8), v1.Xor(v9), v2.Xor(v10), v3.Xor(v11),
-		v4.Xor(v12), v5.Xor(v13), v6.Xor(v14), v7.Xor(v15),
-	)
-	o0.StoreArray(&out[0])
-	o1.StoreArray(&out[1])
-	o2.StoreArray(&out[2])
-	o3.StoreArray(&out[3])
-	o4.StoreArray(&out[4])
-	o5.StoreArray(&out[5])
-	o6.StoreArray(&out[6])
-	o7.StoreArray(&out[7])
-}
-
-// -----------------------------------------------------------------------------
 // 16-way AVX-512 ZMM kernels (32 ZMM registers + VPRORVD, zero state spills)
 // -----------------------------------------------------------------------------
 
@@ -1019,59 +735,10 @@ func loadPair512(lo, hi []byte) archsimd.Uint32x16 {
 	return z.SetHi(archsimd.LoadUint8x32(hi).ReshapeToUint32s())
 }
 
-func transposeStore16HalfAVX512(dst *[8][16]uint32, s0, s1, s2, s3, s4, s5, s6, s7 archsimd.Uint32x16, evenIdx, oddIdx archsimd.Uint64x8) {
-	u0 := s0.InterleaveLoGrouped(s1).ReshapeToUint64s()
-	u1 := s0.InterleaveHiGrouped(s1).ReshapeToUint64s()
-	u2 := s2.InterleaveLoGrouped(s3).ReshapeToUint64s()
-	u3 := s2.InterleaveHiGrouped(s3).ReshapeToUint64s()
-	u4 := s4.InterleaveLoGrouped(s5).ReshapeToUint64s()
-	u5 := s4.InterleaveHiGrouped(s5).ReshapeToUint64s()
-	u6 := s6.InterleaveLoGrouped(s7).ReshapeToUint64s()
-	u7 := s6.InterleaveHiGrouped(s7).ReshapeToUint64s()
-
-	b0 := u0.InterleaveLoGrouped(u2)
-	b1 := u0.InterleaveHiGrouped(u2)
-	b2 := u1.InterleaveLoGrouped(u3)
-	b3 := u1.InterleaveHiGrouped(u3)
-	b4 := u4.InterleaveLoGrouped(u6)
-	b5 := u4.InterleaveHiGrouped(u6)
-	b6 := u5.InterleaveLoGrouped(u7)
-	b7 := u5.InterleaveHiGrouped(u7)
-
-	b0.ConcatPermute(b4, evenIdx).ReshapeToUint32s().StoreArray(&dst[0])
-	b0.ConcatPermute(b4, oddIdx).ReshapeToUint32s().StoreArray(&dst[4])
-	b1.ConcatPermute(b5, evenIdx).ReshapeToUint32s().StoreArray(&dst[1])
-	b1.ConcatPermute(b5, oddIdx).ReshapeToUint32s().StoreArray(&dst[5])
-	b2.ConcatPermute(b6, evenIdx).ReshapeToUint32s().StoreArray(&dst[2])
-	b2.ConcatPermute(b6, oddIdx).ReshapeToUint32s().StoreArray(&dst[6])
-	b3.ConcatPermute(b7, evenIdx).ReshapeToUint32s().StoreArray(&dst[3])
-	b3.ConcatPermute(b7, oddIdx).ReshapeToUint32s().StoreArray(&dst[7])
-}
-
-func loadTransposed16HalfAVX512(p []byte, dst *[8][16]uint32, evenIdx, oddIdx archsimd.Uint64x8) {
-	_ = p[15*ChunkSize+31]
-	s0 := loadPair512(p[0*ChunkSize:], p[4*ChunkSize:])
-	s1 := loadPair512(p[1*ChunkSize:], p[5*ChunkSize:])
-	s2 := loadPair512(p[2*ChunkSize:], p[6*ChunkSize:])
-	s3 := loadPair512(p[3*ChunkSize:], p[7*ChunkSize:])
-	s4 := loadPair512(p[8*ChunkSize:], p[12*ChunkSize:])
-	s5 := loadPair512(p[9*ChunkSize:], p[13*ChunkSize:])
-	s6 := loadPair512(p[10*ChunkSize:], p[14*ChunkSize:])
-	s7 := loadPair512(p[11*ChunkSize:], p[15*ChunkSize:])
-	transposeStore16HalfAVX512(dst, s0, s1, s2, s3, s4, s5, s6, s7, evenIdx, oddIdx)
-}
-
-func loadTransposed16HalfCombinedAVX512(p []byte, dst *[8][16]uint32, evenIdx, oddIdx archsimd.Uint64x8) {
-	_ = p[16320+31]
-	s0 := loadPair512(p[256:], p[4544:])
-	s1 := loadPair512(p[1280:], p[5568:])
-	s2 := loadPair512(p[2368:], p[6656:])
-	s3 := loadPair512(p[3392:], p[7680:])
-	s4 := loadPair512(p[8896:], p[13184:])
-	s5 := loadPair512(p[9920:], p[14208:])
-	s6 := loadPair512(p[11008:], p[15296:])
-	s7 := loadPair512(p[12032:], p[16320:])
-	transposeStore16HalfAVX512(dst, s0, s1, s2, s3, s4, s5, s6, s7, evenIdx, oddIdx)
+func loadCVPair512(lo, hi *[8]uint32) archsimd.Uint32x16 {
+	var z archsimd.Uint32x16
+	z = z.SetLo(archsimd.LoadUint32x8Array(lo))
+	return z.SetHi(archsimd.LoadUint32x8Array(hi))
 }
 
 func storeTransposed8x16AVX512(cvs *[16][8]uint32, v0, v1, v2, v3, v4, v5, v6, v7 archsimd.Uint32x16) {
@@ -1147,15 +814,7 @@ func g16AVX512(a, b, c, d archsimd.Uint32x16, mx, my *[16]uint32, r16, r12, r8, 
 }
 
 func compressChunks16AVX512WithScratch(cvs *[16][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32, sc *avx512Scratch) {
-	compressChunks16AVX512Core(cvs, buf, key, counter, flags, sc, false)
-}
-
-func compressChunks16AVX512Core(cvs *[16][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32, sc *avx512Scratch, combined bool) {
-	if combined {
-		_ = buf[BaoCombined16Size-1]
-	} else {
-		_ = buf[16*ChunkSize-1]
-	}
+	_ = buf[16*ChunkSize-1]
 
 	ctrLo, ctrHi := counters16(counter)
 
@@ -1167,22 +826,50 @@ func compressChunks16AVX512Core(cvs *[16][8]uint32, buf []byte, key *[8]uint32, 
 	v5 := archsimd.BroadcastUint32x16(key[5])
 	v6 := archsimd.BroadcastUint32x16(key[6])
 	v7 := archsimd.BroadcastUint32x16(key[7])
-	r16 := archsimd.LoadUint32x16Array(&rot16Vec16)
-	r12 := archsimd.LoadUint32x16Array(&rot12Vec16)
-	r8 := archsimd.LoadUint32x16Array(&rot8Vec16)
-	r7 := archsimd.LoadUint32x16Array(&rot7Vec16)
-	evenIdx := archsimd.LoadUint64x8Array(&evenLanes64)
-	oddIdx := archsimd.LoadUint64x8Array(&oddLanes64)
 	mv := &sc.mv
 	p := buf
 
 	for blk := range 16 {
-		if combined {
-			loadTransposed16HalfCombinedAVX512(p, (*[8][16]uint32)(mv[0:8]), evenIdx, oddIdx)
-			loadTransposed16HalfCombinedAVX512(p[32:], (*[8][16]uint32)(mv[8:16]), evenIdx, oddIdx)
-		} else {
-			loadTransposed16HalfAVX512(p, (*[8][16]uint32)(mv[0:8]), evenIdx, oddIdx)
-			loadTransposed16HalfAVX512(p[32:], (*[8][16]uint32)(mv[8:16]), evenIdx, oddIdx)
+		for h := range 2 {
+			q := p[h*32:]
+			_ = q[15*ChunkSize+31]
+			s0 := loadPair512(q[0*ChunkSize:], q[4*ChunkSize:])
+			s1 := loadPair512(q[1*ChunkSize:], q[5*ChunkSize:])
+			u0 := s0.InterleaveLoGrouped(s1).ReshapeToUint64s()
+			u1 := s0.InterleaveHiGrouped(s1).ReshapeToUint64s()
+			s2 := loadPair512(q[2*ChunkSize:], q[6*ChunkSize:])
+			s3 := loadPair512(q[3*ChunkSize:], q[7*ChunkSize:])
+			u2 := s2.InterleaveLoGrouped(s3).ReshapeToUint64s()
+			u3 := s2.InterleaveHiGrouped(s3).ReshapeToUint64s()
+			b0 := u0.InterleaveLoGrouped(u2)
+			b1 := u0.InterleaveHiGrouped(u2)
+			b2 := u1.InterleaveLoGrouped(u3)
+			b3 := u1.InterleaveHiGrouped(u3)
+
+			s4 := loadPair512(q[8*ChunkSize:], q[12*ChunkSize:])
+			s5 := loadPair512(q[9*ChunkSize:], q[13*ChunkSize:])
+			u4 := s4.InterleaveLoGrouped(s5).ReshapeToUint64s()
+			u5 := s4.InterleaveHiGrouped(s5).ReshapeToUint64s()
+			s6 := loadPair512(q[10*ChunkSize:], q[14*ChunkSize:])
+			s7 := loadPair512(q[11*ChunkSize:], q[15*ChunkSize:])
+			u6 := s6.InterleaveLoGrouped(s7).ReshapeToUint64s()
+			u7 := s6.InterleaveHiGrouped(s7).ReshapeToUint64s()
+			b4 := u4.InterleaveLoGrouped(u6)
+			b5 := u4.InterleaveHiGrouped(u6)
+			b6 := u5.InterleaveLoGrouped(u7)
+			b7 := u5.InterleaveHiGrouped(u7)
+
+			evenIdx := archsimd.LoadUint64x8Array(&evenLanes64)
+			oddIdx := archsimd.LoadUint64x8Array(&oddLanes64)
+			dst := (*[8][16]uint32)(mv[h*8 : h*8+8])
+			b0.ConcatPermute(b4, evenIdx).ReshapeToUint32s().StoreArray(&dst[0])
+			b0.ConcatPermute(b4, oddIdx).ReshapeToUint32s().StoreArray(&dst[4])
+			b1.ConcatPermute(b5, evenIdx).ReshapeToUint32s().StoreArray(&dst[1])
+			b1.ConcatPermute(b5, oddIdx).ReshapeToUint32s().StoreArray(&dst[5])
+			b2.ConcatPermute(b6, evenIdx).ReshapeToUint32s().StoreArray(&dst[2])
+			b2.ConcatPermute(b6, oddIdx).ReshapeToUint32s().StoreArray(&dst[6])
+			b3.ConcatPermute(b7, evenIdx).ReshapeToUint32s().StoreArray(&dst[3])
+			b3.ConcatPermute(b7, oddIdx).ReshapeToUint32s().StoreArray(&dst[7])
 		}
 		p = p[BlockSize:]
 
@@ -1202,76 +889,22 @@ func compressChunks16AVX512Core(cvs *[16][8]uint32, buf []byte, key *[8]uint32, 
 		v13 := ctrHi
 		v14 := archsimd.LoadUint32x16Array(&blockLenVec16)
 		v15 := archsimd.BroadcastUint32x16(f)
+		r16 := archsimd.LoadUint32x16Array(&rot16Vec16)
+		r12 := archsimd.LoadUint32x16Array(&rot12Vec16)
+		r8 := archsimd.LoadUint32x16Array(&rot8Vec16)
+		r7 := archsimd.LoadUint32x16Array(&rot7Vec16)
 
-		// Round 0
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[0], &mv[1], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[2], &mv[3], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[4], &mv[5], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[6], &mv[7], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[8], &mv[9], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[10], &mv[11], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[12], &mv[13], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[14], &mv[15], r16, r12, r8, r7)
-
-		// Round 1
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[2], &mv[6], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[3], &mv[10], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[7], &mv[0], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[4], &mv[13], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[1], &mv[11], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[12], &mv[5], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[9], &mv[14], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[15], &mv[8], r16, r12, r8, r7)
-
-		// Round 2
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[3], &mv[4], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[10], &mv[12], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[13], &mv[2], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[7], &mv[14], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[6], &mv[5], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[9], &mv[0], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[11], &mv[15], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[8], &mv[1], r16, r12, r8, r7)
-
-		// Round 3
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[10], &mv[7], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[12], &mv[9], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[14], &mv[3], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[13], &mv[15], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[4], &mv[0], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[11], &mv[2], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[5], &mv[8], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[1], &mv[6], r16, r12, r8, r7)
-
-		// Round 4
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[12], &mv[13], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[9], &mv[11], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[15], &mv[10], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[14], &mv[8], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[7], &mv[2], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[5], &mv[3], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[0], &mv[1], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[6], &mv[4], r16, r12, r8, r7)
-
-		// Round 5
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[9], &mv[14], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[11], &mv[5], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[8], &mv[12], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[15], &mv[1], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[13], &mv[3], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[0], &mv[10], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[2], &mv[6], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[4], &mv[7], r16, r12, r8, r7)
-
-		// Round 6
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[11], &mv[15], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[5], &mv[0], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[1], &mv[9], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[8], &mv[6], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[14], &mv[10], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[2], &mv[12], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[3], &mv[4], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[7], &mv[13], r16, r12, r8, r7)
+		for r := range 7 {
+			s := &msgScheduleX86[r]
+			v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[s[0]&15], &mv[s[1]&15], r16, r12, r8, r7)
+			v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[s[2]&15], &mv[s[3]&15], r16, r12, r8, r7)
+			v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[s[4]&15], &mv[s[5]&15], r16, r12, r8, r7)
+			v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[s[6]&15], &mv[s[7]&15], r16, r12, r8, r7)
+			v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[s[8]&15], &mv[s[9]&15], r16, r12, r8, r7)
+			v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[s[10]&15], &mv[s[11]&15], r16, r12, r8, r7)
+			v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[s[12]&15], &mv[s[13]&15], r16, r12, r8, r7)
+			v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[s[14]&15], &mv[s[15]&15], r16, r12, r8, r7)
+		}
 
 		v0 = v0.Xor(v8)
 		v1 = v1.Xor(v9)
@@ -1286,6 +919,200 @@ func compressChunks16AVX512Core(cvs *[16][8]uint32, buf []byte, key *[8]uint32, 
 	storeTransposed8x16AVX512(cvs, v0, v1, v2, v3, v4, v5, v6, v7)
 }
 
+func compressChunks16CombinedAVX512WithScratch(cvs *[16][8]uint32, enc []byte, key *[8]uint32, counter uint64, flags uint32, sc *avx512Scratch) {
+	_ = enc[BaoCombined16Size-1]
+
+	ctrLo, ctrHi := counters16(counter)
+
+	v0 := archsimd.BroadcastUint32x16(key[0])
+	v1 := archsimd.BroadcastUint32x16(key[1])
+	v2 := archsimd.BroadcastUint32x16(key[2])
+	v3 := archsimd.BroadcastUint32x16(key[3])
+	v4 := archsimd.BroadcastUint32x16(key[4])
+	v5 := archsimd.BroadcastUint32x16(key[5])
+	v6 := archsimd.BroadcastUint32x16(key[6])
+	v7 := archsimd.BroadcastUint32x16(key[7])
+	mv := &sc.mv
+	p := enc
+
+	for blk := range 16 {
+		for h := range 2 {
+			q := p[h*32:]
+			_ = q[16320+31]
+			s0 := loadPair512(q[256:], q[4544:])
+			s1 := loadPair512(q[1280:], q[5568:])
+			u0 := s0.InterleaveLoGrouped(s1).ReshapeToUint64s()
+			u1 := s0.InterleaveHiGrouped(s1).ReshapeToUint64s()
+			s2 := loadPair512(q[2368:], q[6656:])
+			s3 := loadPair512(q[3392:], q[7680:])
+			u2 := s2.InterleaveLoGrouped(s3).ReshapeToUint64s()
+			u3 := s2.InterleaveHiGrouped(s3).ReshapeToUint64s()
+			b0 := u0.InterleaveLoGrouped(u2)
+			b1 := u0.InterleaveHiGrouped(u2)
+			b2 := u1.InterleaveLoGrouped(u3)
+			b3 := u1.InterleaveHiGrouped(u3)
+
+			s4 := loadPair512(q[8896:], q[13184:])
+			s5 := loadPair512(q[9920:], q[14208:])
+			u4 := s4.InterleaveLoGrouped(s5).ReshapeToUint64s()
+			u5 := s4.InterleaveHiGrouped(s5).ReshapeToUint64s()
+			s6 := loadPair512(q[11008:], q[15296:])
+			s7 := loadPair512(q[12032:], q[16320:])
+			u6 := s6.InterleaveLoGrouped(s7).ReshapeToUint64s()
+			u7 := s6.InterleaveHiGrouped(s7).ReshapeToUint64s()
+			b4 := u4.InterleaveLoGrouped(u6)
+			b5 := u4.InterleaveHiGrouped(u6)
+			b6 := u5.InterleaveLoGrouped(u7)
+			b7 := u5.InterleaveHiGrouped(u7)
+
+			evenIdx := archsimd.LoadUint64x8Array(&evenLanes64)
+			oddIdx := archsimd.LoadUint64x8Array(&oddLanes64)
+			dst := (*[8][16]uint32)(mv[h*8 : h*8+8])
+			b0.ConcatPermute(b4, evenIdx).ReshapeToUint32s().StoreArray(&dst[0])
+			b0.ConcatPermute(b4, oddIdx).ReshapeToUint32s().StoreArray(&dst[4])
+			b1.ConcatPermute(b5, evenIdx).ReshapeToUint32s().StoreArray(&dst[1])
+			b1.ConcatPermute(b5, oddIdx).ReshapeToUint32s().StoreArray(&dst[5])
+			b2.ConcatPermute(b6, evenIdx).ReshapeToUint32s().StoreArray(&dst[2])
+			b2.ConcatPermute(b6, oddIdx).ReshapeToUint32s().StoreArray(&dst[6])
+			b3.ConcatPermute(b7, evenIdx).ReshapeToUint32s().StoreArray(&dst[3])
+			b3.ConcatPermute(b7, oddIdx).ReshapeToUint32s().StoreArray(&dst[7])
+		}
+		p = p[BlockSize:]
+
+		f := flags
+		if blk == 0 {
+			f |= FlagChunkStart
+		}
+		if blk == 15 {
+			f |= FlagChunkEnd
+		}
+
+		v8 := archsimd.LoadUint32x16Array(&iv0Vec16)
+		v9 := archsimd.LoadUint32x16Array(&iv1Vec16)
+		v10 := archsimd.LoadUint32x16Array(&iv2Vec16)
+		v11 := archsimd.LoadUint32x16Array(&iv3Vec16)
+		v12 := ctrLo
+		v13 := ctrHi
+		v14 := archsimd.LoadUint32x16Array(&blockLenVec16)
+		v15 := archsimd.BroadcastUint32x16(f)
+		r16 := archsimd.LoadUint32x16Array(&rot16Vec16)
+		r12 := archsimd.LoadUint32x16Array(&rot12Vec16)
+		r8 := archsimd.LoadUint32x16Array(&rot8Vec16)
+		r7 := archsimd.LoadUint32x16Array(&rot7Vec16)
+
+		for r := range 7 {
+			s := &msgScheduleX86[r]
+			v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[s[0]&15], &mv[s[1]&15], r16, r12, r8, r7)
+			v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[s[2]&15], &mv[s[3]&15], r16, r12, r8, r7)
+			v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[s[4]&15], &mv[s[5]&15], r16, r12, r8, r7)
+			v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[s[6]&15], &mv[s[7]&15], r16, r12, r8, r7)
+			v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[s[8]&15], &mv[s[9]&15], r16, r12, r8, r7)
+			v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[s[10]&15], &mv[s[11]&15], r16, r12, r8, r7)
+			v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[s[12]&15], &mv[s[13]&15], r16, r12, r8, r7)
+			v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[s[14]&15], &mv[s[15]&15], r16, r12, r8, r7)
+		}
+
+		v0 = v0.Xor(v8)
+		v1 = v1.Xor(v9)
+		v2 = v2.Xor(v10)
+		v3 = v3.Xor(v11)
+		v4 = v4.Xor(v12)
+		v5 = v5.Xor(v13)
+		v6 = v6.Xor(v14)
+		v7 = v7.Xor(v15)
+	}
+
+	storeTransposed8x16AVX512(cvs, v0, v1, v2, v3, v4, v5, v6, v7)
+}
+
+// compressParents16AVX512WithScratch merges 16 pairs of child CVs (in[0..31])
+// into 16 parent CVs (out[0..15]) in one 512-bit ZMM pass. All inputs are
+// transposed into sc.mv before any outputs are written, so out may safely
+// alias in[:16].
+func compressParents16AVX512WithScratch(out *[16][8]uint32, in *[32][8]uint32, key *[8]uint32, flags uint32, sc *avx512Scratch) {
+	evenIdx := archsimd.LoadUint64x8Array(&evenLanes64)
+	oddIdx := archsimd.LoadUint64x8Array(&oddLanes64)
+	mv := &sc.mv
+
+	for h := range 2 {
+		s0 := loadCVPair512(&in[0+h], &in[8+h])
+		s1 := loadCVPair512(&in[2+h], &in[10+h])
+		u0 := s0.InterleaveLoGrouped(s1).ReshapeToUint64s()
+		u1 := s0.InterleaveHiGrouped(s1).ReshapeToUint64s()
+		s2 := loadCVPair512(&in[4+h], &in[12+h])
+		s3 := loadCVPair512(&in[6+h], &in[14+h])
+		u2 := s2.InterleaveLoGrouped(s3).ReshapeToUint64s()
+		u3 := s2.InterleaveHiGrouped(s3).ReshapeToUint64s()
+		b0 := u0.InterleaveLoGrouped(u2)
+		b1 := u0.InterleaveHiGrouped(u2)
+		b2 := u1.InterleaveLoGrouped(u3)
+		b3 := u1.InterleaveHiGrouped(u3)
+
+		s4 := loadCVPair512(&in[16+h], &in[24+h])
+		s5 := loadCVPair512(&in[18+h], &in[26+h])
+		u4 := s4.InterleaveLoGrouped(s5).ReshapeToUint64s()
+		u5 := s4.InterleaveHiGrouped(s5).ReshapeToUint64s()
+		s6 := loadCVPair512(&in[20+h], &in[28+h])
+		s7 := loadCVPair512(&in[22+h], &in[30+h])
+		u6 := s6.InterleaveLoGrouped(s7).ReshapeToUint64s()
+		u7 := s6.InterleaveHiGrouped(s7).ReshapeToUint64s()
+		b4 := u4.InterleaveLoGrouped(u6)
+		b5 := u4.InterleaveHiGrouped(u6)
+		b6 := u5.InterleaveLoGrouped(u7)
+		b7 := u5.InterleaveHiGrouped(u7)
+
+		dst := (*[8][16]uint32)(mv[h*8 : h*8+8])
+		b0.ConcatPermute(b4, evenIdx).ReshapeToUint32s().StoreArray(&dst[0])
+		b0.ConcatPermute(b4, oddIdx).ReshapeToUint32s().StoreArray(&dst[4])
+		b1.ConcatPermute(b5, evenIdx).ReshapeToUint32s().StoreArray(&dst[1])
+		b1.ConcatPermute(b5, oddIdx).ReshapeToUint32s().StoreArray(&dst[5])
+		b2.ConcatPermute(b6, evenIdx).ReshapeToUint32s().StoreArray(&dst[2])
+		b2.ConcatPermute(b6, oddIdx).ReshapeToUint32s().StoreArray(&dst[6])
+		b3.ConcatPermute(b7, evenIdx).ReshapeToUint32s().StoreArray(&dst[3])
+		b3.ConcatPermute(b7, oddIdx).ReshapeToUint32s().StoreArray(&dst[7])
+	}
+
+	var zero archsimd.Uint32x16
+	v0 := archsimd.BroadcastUint32x16(key[0])
+	v1 := archsimd.BroadcastUint32x16(key[1])
+	v2 := archsimd.BroadcastUint32x16(key[2])
+	v3 := archsimd.BroadcastUint32x16(key[3])
+	v4 := archsimd.BroadcastUint32x16(key[4])
+	v5 := archsimd.BroadcastUint32x16(key[5])
+	v6 := archsimd.BroadcastUint32x16(key[6])
+	v7 := archsimd.BroadcastUint32x16(key[7])
+	v8 := archsimd.LoadUint32x16Array(&iv0Vec16)
+	v9 := archsimd.LoadUint32x16Array(&iv1Vec16)
+	v10 := archsimd.LoadUint32x16Array(&iv2Vec16)
+	v11 := archsimd.LoadUint32x16Array(&iv3Vec16)
+	v12 := zero
+	v13 := zero
+	v14 := archsimd.LoadUint32x16Array(&blockLenVec16)
+	v15 := archsimd.BroadcastUint32x16(flags | FlagParent)
+	r16 := archsimd.LoadUint32x16Array(&rot16Vec16)
+	r12 := archsimd.LoadUint32x16Array(&rot12Vec16)
+	r8 := archsimd.LoadUint32x16Array(&rot8Vec16)
+	r7 := archsimd.LoadUint32x16Array(&rot7Vec16)
+
+	for r := range 7 {
+		s := &msgScheduleX86[r]
+		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[s[0]&15], &mv[s[1]&15], r16, r12, r8, r7)
+		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[s[2]&15], &mv[s[3]&15], r16, r12, r8, r7)
+		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[s[4]&15], &mv[s[5]&15], r16, r12, r8, r7)
+		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[s[6]&15], &mv[s[7]&15], r16, r12, r8, r7)
+		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[s[8]&15], &mv[s[9]&15], r16, r12, r8, r7)
+		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[s[10]&15], &mv[s[11]&15], r16, r12, r8, r7)
+		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[s[12]&15], &mv[s[13]&15], r16, r12, r8, r7)
+		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[s[14]&15], &mv[s[15]&15], r16, r12, r8, r7)
+	}
+
+	storeTransposed8x16AVX512(
+		out,
+		v0.Xor(v8), v1.Xor(v9), v2.Xor(v10), v3.Xor(v11),
+		v4.Xor(v12), v5.Xor(v13), v6.Xor(v14), v7.Xor(v15),
+	)
+}
+
 // -----------------------------------------------------------------------------
 // Fused 16 KiB full-buffer, Bao subtree, and dispatch helpers for AVX-512
 // -----------------------------------------------------------------------------
@@ -1296,7 +1123,8 @@ func reduceFullBufferAVX512WithScratch(buf []byte, key *[8]uint32, counter uint6
 	var lvl1 [4][8]uint32
 	var lvl0 [2][8]uint32
 	compressChunks16AVX512WithScratch(&lvl3, buf, key, counter, flags, sc)
-	compressParents8OutAVX512WithScratch(&lvl2, &lvl3, key, flags, sc)
+	compressParents4OutAVX512((*[4][8]uint32)(lvl2[0:4]), (*[8][8]uint32)(lvl3[0:8]), key, flags)
+	compressParents4OutAVX512((*[4][8]uint32)(lvl2[4:8]), (*[8][8]uint32)(lvl3[8:16]), key, flags)
 	compressParents4OutAVX512(&lvl1, &lvl2, key, flags)
 	compressParentPairOutAVX512(&lvl0, &lvl1, key, flags)
 	return lvl0[0], lvl0[1]
@@ -1319,7 +1147,36 @@ func compressBufferFullAVX512(buf *[MaxSIMD * ChunkSize]byte, key *[8]uint32, co
 func compressFullBuffersRangeAVX512(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32) {
 	const bufsize = MaxSIMD * ChunkSize
 	sc := avx512ScratchPool.Get().(*avx512Scratch)
-	for i := range cvs {
+
+	// Batch parent reductions across 4 consecutive 16 KiB buffers (64 KiB =
+	// minBufsPerWorker): 4x16-way chunks -> 2x16-way parents (64->32) ->
+	// 1x16-way parents (32->16) -> 2x4-way parents (16->8) -> 1x4-way parents (8->4).
+	var lvl [64][8]uint32
+	i := 0
+	for i+4 <= len(cvs) {
+		compressChunks16AVX512WithScratch((*[16][8]uint32)(lvl[0:16]), buf[(i+0)*bufsize:], key, counter+uint64(i+0)*MaxSIMD, flags, sc)
+		compressChunks16AVX512WithScratch((*[16][8]uint32)(lvl[16:32]), buf[(i+1)*bufsize:], key, counter+uint64(i+1)*MaxSIMD, flags, sc)
+		compressChunks16AVX512WithScratch((*[16][8]uint32)(lvl[32:48]), buf[(i+2)*bufsize:], key, counter+uint64(i+2)*MaxSIMD, flags, sc)
+		compressChunks16AVX512WithScratch((*[16][8]uint32)(lvl[48:64]), buf[(i+3)*bufsize:], key, counter+uint64(i+3)*MaxSIMD, flags, sc)
+		compressParents16AVX512WithScratch((*[16][8]uint32)(lvl[0:16]), (*[32][8]uint32)(lvl[0:32]), key, flags, sc)
+		compressParents16AVX512WithScratch((*[16][8]uint32)(lvl[16:32]), (*[32][8]uint32)(lvl[32:64]), key, flags, sc)
+		compressParents16AVX512WithScratch((*[16][8]uint32)(lvl[0:16]), (*[32][8]uint32)(lvl[0:32]), key, flags, sc)
+		compressParents4OutAVX512((*[4][8]uint32)(lvl[0:4]), (*[8][8]uint32)(lvl[0:8]), key, flags)
+		compressParents4OutAVX512((*[4][8]uint32)(lvl[4:8]), (*[8][8]uint32)(lvl[8:16]), key, flags)
+		compressParents4OutAVX512((*[4][8]uint32)(cvs[i:i+4]), (*[8][8]uint32)(lvl[0:8]), key, flags)
+		i += 4
+	}
+	if i+2 <= len(cvs) {
+		compressChunks16AVX512WithScratch((*[16][8]uint32)(lvl[0:16]), buf[(i+0)*bufsize:], key, counter+uint64(i+0)*MaxSIMD, flags, sc)
+		compressChunks16AVX512WithScratch((*[16][8]uint32)(lvl[16:32]), buf[(i+1)*bufsize:], key, counter+uint64(i+1)*MaxSIMD, flags, sc)
+		compressParents16AVX512WithScratch((*[16][8]uint32)(lvl[0:16]), (*[32][8]uint32)(lvl[0:32]), key, flags, sc)
+		compressParents4OutAVX512((*[4][8]uint32)(lvl[0:4]), (*[8][8]uint32)(lvl[0:8]), key, flags)
+		compressParents4OutAVX512((*[4][8]uint32)(lvl[4:8]), (*[8][8]uint32)(lvl[8:16]), key, flags)
+		compressParents4OutAVX512((*[4][8]uint32)(lvl[0:4]), (*[8][8]uint32)(lvl[0:8]), key, flags)
+		compressParentPairOutAVX512((*[2][8]uint32)(cvs[i:i+2]), (*[4][8]uint32)(lvl[0:4]), key, flags)
+		i += 2
+	}
+	for ; i < len(cvs); i++ {
 		b := buf[i*bufsize : (i+1)*bufsize]
 		left, right := reduceFullBufferAVX512WithScratch(b, key, counter+uint64(i)*MaxSIMD, flags, sc)
 		cvs[i] = compressParentCVAVX512(&left, &right, key, flags)
@@ -1327,9 +1184,9 @@ func compressFullBuffersRangeAVX512(cvs [][8]uint32, buf []byte, key *[8]uint32,
 	avx512ScratchPool.Put(sc)
 }
 
-func reduceSubtree16ParentsAVX512(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *[8][8]uint32, lvl3 *[MaxSIMD][8]uint32, rootFlags uint32, sc *avx512Scratch) [8]uint32 {
-	compressParents8OutAVX512WithScratch(lvl2, lvl3, &IV, 0, sc)
-	avx512ScratchPool.Put(sc)
+func reduceSubtree16ParentsAVX512(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *[8][8]uint32, lvl3 *[MaxSIMD][8]uint32, rootFlags uint32) [8]uint32 {
+	compressParents4OutAVX512((*[4][8]uint32)(lvl2[0:4]), (*[8][8]uint32)(lvl3[0:8]), &IV, 0)
+	compressParents4OutAVX512((*[4][8]uint32)(lvl2[4:8]), (*[8][8]uint32)(lvl3[8:16]), &IV, 0)
 	compressParents4OutAVX512(lvl1, lvl2, &IV, 0)
 	compressParentPairOutAVX512(lvl0, lvl1, &IV, 0)
 	return compressParentCVAVX512(&lvl0[0], &lvl0[1], &IV, rootFlags)
@@ -1337,60 +1194,43 @@ func reduceSubtree16ParentsAVX512(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *
 
 func compressSubtree16AVX512(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *[8][8]uint32, lvl3 *[MaxSIMD][8]uint32, buf []byte, counter uint64, rootFlags uint32) [8]uint32 {
 	sc := avx512ScratchPool.Get().(*avx512Scratch)
-	compressChunks16AVX512Core(lvl3, buf, &IV, counter, 0, sc, false)
-	return reduceSubtree16ParentsAVX512(lvl0, lvl1, lvl2, lvl3, rootFlags, sc)
+	compressChunks16AVX512WithScratch(lvl3, buf, &IV, counter, 0, sc)
+	avx512ScratchPool.Put(sc)
+	return reduceSubtree16ParentsAVX512(lvl0, lvl1, lvl2, lvl3, rootFlags)
 }
 
 func compressSubtree16CombinedAVX512(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *[8][8]uint32, lvl3 *[MaxSIMD][8]uint32, enc []byte, counter uint64, rootFlags uint32) [8]uint32 {
 	sc := avx512ScratchPool.Get().(*avx512Scratch)
-	compressChunks16AVX512Core(lvl3, enc, &IV, counter, 0, sc, true)
-	return reduceSubtree16ParentsAVX512(lvl0, lvl1, lvl2, lvl3, rootFlags, sc)
+	compressChunks16CombinedAVX512WithScratch(lvl3, enc, &IV, counter, 0, sc)
+	avx512ScratchPool.Put(sc)
+	return reduceSubtree16ParentsAVX512(lvl0, lvl1, lvl2, lvl3, rootFlags)
 }
 
 func compressChunksDispatchAVX512(cvs *[MaxSIMD][8]uint32, buf []byte, n int, key *[8]uint32, counter uint64, flags uint32) {
-	switch {
-	case n == 1:
-		cvs[0] = ChainingValue(compressChunk(buf[:ChunkSize], key, counter, flags))
-	case n == 2:
-		compressChunkPairAVX512((*[2][8]uint32)(cvs[:2]), buf[:2*ChunkSize], key, counter, flags)
-	case n == 3:
-		compressChunkQuadAVX512((*[4][8]uint32)(cvs[:4]), buf[0:ChunkSize], buf[ChunkSize:2*ChunkSize], buf[2*ChunkSize:3*ChunkSize], buf[2*ChunkSize:3*ChunkSize], key, counter, flags)
-	case n == 4:
-		compressChunkQuadAVX512((*[4][8]uint32)(cvs[:4]), buf[0:ChunkSize], buf[ChunkSize:2*ChunkSize], buf[2*ChunkSize:3*ChunkSize], buf[3*ChunkSize:4*ChunkSize], key, counter, flags)
-	case n <= 8:
-		sc := avx512ScratchPool.Get().(*avx512Scratch)
-		if len(buf) >= 8*ChunkSize {
-			compressChunks8AVX512WithScratch((*[8][8]uint32)(cvs[:8]), buf[:8*ChunkSize], key, counter, flags, sc)
-		} else {
-			var tmp [8 * ChunkSize]byte
-			copy(tmp[:], buf[:n*ChunkSize])
-			compressChunks8AVX512WithScratch((*[8][8]uint32)(cvs[:8]), tmp[:], key, counter, flags, sc)
-		}
-		avx512ScratchPool.Put(sc)
-	case len(buf) >= 16*ChunkSize:
+	if n >= 9 && len(buf) >= 16*ChunkSize {
 		sc := avx512ScratchPool.Get().(*avx512Scratch)
 		compressChunks16AVX512WithScratch(cvs, buf[:16*ChunkSize], key, counter, flags, sc)
 		avx512ScratchPool.Put(sc)
-	default:
-		sc := avx512ScratchPool.Get().(*avx512Scratch)
-		compressChunks8AVX512WithScratch((*[8][8]uint32)(cvs[:8]), buf[:8*ChunkSize], key, counter, flags, sc)
-		tail := buf[8*ChunkSize:]
-		rem := n - 8
-		switch rem {
-		case 1:
-			cvs[8] = ChainingValue(compressChunk(tail[:ChunkSize], key, counter+8, flags))
-		case 2:
-			compressChunkPairAVX512((*[2][8]uint32)(cvs[8:10]), tail[:2*ChunkSize], key, counter+8, flags)
-		case 3:
-			compressChunkQuadAVX512((*[4][8]uint32)(cvs[8:12]), tail[0:ChunkSize], tail[ChunkSize:2*ChunkSize], tail[2*ChunkSize:3*ChunkSize], tail[2*ChunkSize:3*ChunkSize], key, counter+8, flags)
-		case 4:
-			compressChunkQuadAVX512((*[4][8]uint32)(cvs[8:12]), tail[0:ChunkSize], tail[ChunkSize:2*ChunkSize], tail[2*ChunkSize:3*ChunkSize], tail[3*ChunkSize:4*ChunkSize], key, counter+8, flags)
-		default:
-			var tmp [8 * ChunkSize]byte
-			copy(tmp[:], tail[:rem*ChunkSize])
-			compressChunks8AVX512WithScratch((*[8][8]uint32)(cvs[8:16]), tmp[:], key, counter+8, flags, sc)
-		}
-		avx512ScratchPool.Put(sc)
+		return
+	}
+	i := 0
+	for i+4 <= n {
+		p := buf[i*ChunkSize:]
+		compressChunkQuadAVX512((*[4][8]uint32)(cvs[i:i+4]), p[0:ChunkSize], p[ChunkSize:2*ChunkSize], p[2*ChunkSize:3*ChunkSize], p[3*ChunkSize:4*ChunkSize], key, counter+uint64(i), flags)
+		i += 4
+	}
+	rem := n - i
+	if rem == 0 {
+		return
+	}
+	tail := buf[i*ChunkSize:]
+	switch rem {
+	case 1:
+		cvs[i] = ChainingValue(compressChunk(tail[:ChunkSize], key, counter+uint64(i), flags))
+	case 2:
+		compressChunkPairAVX512((*[2][8]uint32)(cvs[i:i+2]), tail[:2*ChunkSize], key, counter+uint64(i), flags)
+	case 3:
+		compressChunkQuadAVX512((*[4][8]uint32)(cvs[i:i+4]), tail[0:ChunkSize], tail[ChunkSize:2*ChunkSize], tail[2*ChunkSize:3*ChunkSize], tail[2*ChunkSize:3*ChunkSize], key, counter+uint64(i), flags)
 	}
 }
 
@@ -1425,14 +1265,7 @@ func compressBlocksRunAVX512(dst []byte, block *[16]uint32, cv *[8]uint32, count
 //go:noinline
 func compressBlocksLoopAVX512(dst []byte, mv *[16][16]uint32, cvVec *[8][16]uint32, counter uint64, blockLen uint32, flags uint32) {
 	ctrLo := archsimd.BroadcastUint32x16(uint32(counter)).Add(archsimd.LoadUint32x16Array(&seq16))
-	ctrHi := archsimd.BroadcastUint32x16(uint32(counter >> 32))
-	inc16 := archsimd.LoadUint32x16Array(&inc16Vec16)
-	blVec := archsimd.BroadcastUint32x16(blockLen)
-	flVec := archsimd.BroadcastUint32x16(flags)
-	r16 := archsimd.LoadUint32x16Array(&rot16Vec16)
-	r12 := archsimd.LoadUint32x16Array(&rot12Vec16)
-	r8 := archsimd.LoadUint32x16Array(&rot8Vec16)
-	r7 := archsimd.LoadUint32x16Array(&rot7Vec16)
+	ctrHiWord := uint32(counter >> 32)
 
 	for off := 0; off < len(dst); off += MaxSIMD * BlockSize {
 		v0 := archsimd.LoadUint32x16Array(&cvVec[0])
@@ -1448,79 +1281,25 @@ func compressBlocksLoopAVX512(dst []byte, mv *[16][16]uint32, cvVec *[8][16]uint
 		v10 := archsimd.LoadUint32x16Array(&iv2Vec16)
 		v11 := archsimd.LoadUint32x16Array(&iv3Vec16)
 		v12 := ctrLo
-		v13 := ctrHi
-		v14 := blVec
-		v15 := flVec
+		v13 := archsimd.BroadcastUint32x16(ctrHiWord)
+		v14 := archsimd.BroadcastUint32x16(blockLen)
+		v15 := archsimd.BroadcastUint32x16(flags)
+		r16 := archsimd.LoadUint32x16Array(&rot16Vec16)
+		r12 := archsimd.LoadUint32x16Array(&rot12Vec16)
+		r8 := archsimd.LoadUint32x16Array(&rot8Vec16)
+		r7 := archsimd.LoadUint32x16Array(&rot7Vec16)
 
-		// Round 0
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[0], &mv[1], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[2], &mv[3], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[4], &mv[5], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[6], &mv[7], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[8], &mv[9], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[10], &mv[11], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[12], &mv[13], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[14], &mv[15], r16, r12, r8, r7)
-
-		// Round 1
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[2], &mv[6], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[3], &mv[10], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[7], &mv[0], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[4], &mv[13], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[1], &mv[11], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[12], &mv[5], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[9], &mv[14], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[15], &mv[8], r16, r12, r8, r7)
-
-		// Round 2
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[3], &mv[4], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[10], &mv[12], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[13], &mv[2], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[7], &mv[14], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[6], &mv[5], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[9], &mv[0], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[11], &mv[15], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[8], &mv[1], r16, r12, r8, r7)
-
-		// Round 3
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[10], &mv[7], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[12], &mv[9], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[14], &mv[3], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[13], &mv[15], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[4], &mv[0], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[11], &mv[2], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[5], &mv[8], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[1], &mv[6], r16, r12, r8, r7)
-
-		// Round 4
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[12], &mv[13], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[9], &mv[11], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[15], &mv[10], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[14], &mv[8], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[7], &mv[2], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[5], &mv[3], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[0], &mv[1], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[6], &mv[4], r16, r12, r8, r7)
-
-		// Round 5
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[9], &mv[14], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[11], &mv[5], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[8], &mv[12], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[15], &mv[1], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[13], &mv[3], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[0], &mv[10], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[2], &mv[6], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[4], &mv[7], r16, r12, r8, r7)
-
-		// Round 6
-		v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[11], &mv[15], r16, r12, r8, r7)
-		v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[5], &mv[0], r16, r12, r8, r7)
-		v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[1], &mv[9], r16, r12, r8, r7)
-		v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[8], &mv[6], r16, r12, r8, r7)
-		v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[14], &mv[10], r16, r12, r8, r7)
-		v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[2], &mv[12], r16, r12, r8, r7)
-		v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[3], &mv[4], r16, r12, r8, r7)
-		v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[7], &mv[13], r16, r12, r8, r7)
+		for r := range 7 {
+			s := &msgScheduleX86[r]
+			v0, v4, v8, v12 = g16AVX512(v0, v4, v8, v12, &mv[s[0]&15], &mv[s[1]&15], r16, r12, r8, r7)
+			v1, v5, v9, v13 = g16AVX512(v1, v5, v9, v13, &mv[s[2]&15], &mv[s[3]&15], r16, r12, r8, r7)
+			v2, v6, v10, v14 = g16AVX512(v2, v6, v10, v14, &mv[s[4]&15], &mv[s[5]&15], r16, r12, r8, r7)
+			v3, v7, v11, v15 = g16AVX512(v3, v7, v11, v15, &mv[s[6]&15], &mv[s[7]&15], r16, r12, r8, r7)
+			v0, v5, v10, v15 = g16AVX512(v0, v5, v10, v15, &mv[s[8]&15], &mv[s[9]&15], r16, r12, r8, r7)
+			v1, v6, v11, v12 = g16AVX512(v1, v6, v11, v12, &mv[s[10]&15], &mv[s[11]&15], r16, r12, r8, r7)
+			v2, v7, v8, v13 = g16AVX512(v2, v7, v8, v13, &mv[s[12]&15], &mv[s[13]&15], r16, r12, r8, r7)
+			v3, v4, v9, v14 = g16AVX512(v3, v4, v9, v14, &mv[s[14]&15], &mv[s[15]&15], r16, r12, r8, r7)
+		}
 
 		out := dst[off : off+MaxSIMD*BlockSize]
 		_ = out[MaxSIMD*BlockSize-1]
@@ -1575,6 +1354,6 @@ func compressBlocksLoopAVX512(dst []byte, mv *[16][16]uint32, cvVec *[8][16]uint
 			store4x16HalfAVX512(out[3*64:], 32, a1.InterleaveHiGrouped(a3), a5.InterleaveHiGrouped(a7), loIdx, hiIdx)
 		}
 
-		ctrLo = ctrLo.Add(inc16)
+		ctrLo = ctrLo.Add(archsimd.LoadUint32x16Array(&inc16Vec16))
 	}
 }

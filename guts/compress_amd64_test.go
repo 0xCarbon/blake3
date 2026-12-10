@@ -114,7 +114,23 @@ func TestAMD64DispatchTiers(t *testing.T) {
 				t.Fatalf("CompressSubtree16 root mismatch")
 			}
 
-			// CompressEigentree across serial (32 KiB, 64 KiB) and parallel (128 KiB, 512 KiB) sizes.
+			// CompressEigentree across serial (32 KiB, 64 KiB) and parallel (128 KiB, 512 KiB) sizes,
+			// plus compressFullBuffersRange across 1..7 buffers to cover 4-buf, 2-buf, and 1-buf paths.
+			for _, numBufs := range []int{1, 2, 3, 4, 5, 6, 7} {
+				big := make([]byte, numBufs*MaxSIMD*ChunkSize)
+				for i := range big {
+					big[i] = byte(i*19 + 11)
+				}
+				gotCVs := make([][8]uint32, numBufs)
+				wantCVs := make([][8]uint32, numBufs)
+				compressFullBuffersRange(gotCVs, big, &key, 32, FlagKeyedHash)
+				compressFullBuffersRangeDefault(wantCVs, big, &key, 32, FlagKeyedHash)
+				for i := range numBufs {
+					if gotCVs[i] != wantCVs[i] {
+						t.Fatalf("compressFullBuffersRange(numBufs=%d)[%d] mismatch", numBufs, i)
+					}
+				}
+			}
 			for _, numBufs := range []int{2, 4, 8, 32} {
 				big := make([]byte, numBufs*MaxSIMD*ChunkSize)
 				for i := range big {
@@ -331,6 +347,63 @@ func TestAVX512TransposeModel(t *testing.T) {
 			want := uint32((c << 8) | w)
 			if cvs[c][w] != want {
 				t.Fatalf("storeTransposed8x16AVX512 cvs[%d][%d] = %#x, want %#x", c, w, cvs[c][w], want)
+			}
+		}
+	}
+
+	// Verify msgScheduleX86 matches repeated BLAKE3 MSG_PERMUTATION across all 7 rounds.
+	perm := [16]uint8{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8}
+	cur := [16]uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	for r := range 7 {
+		if msgScheduleX86[r] != cur {
+			t.Fatalf("msgScheduleX86[%d] = %v, want %v", r, msgScheduleX86[r], cur)
+		}
+		var next [16]uint8
+		for i := range 16 {
+			next[i] = cur[perm[i]]
+		}
+		cur = next
+	}
+
+	// Verify compressParents16AVX512WithScratch input transpose model:
+	// 32 child CVs in[0..31] -> mv[w][p] = in[2*p][w] (w<8) and in[2*p+1][w-8] (w>=8).
+	var inCVs [32][8]uint32
+	for idx := range 32 {
+		for w := range 8 {
+			inCVs[idx][w] = uint32((idx << 8) | w)
+		}
+	}
+	var pmv [16]zmm32
+	for h := range 2 {
+		var s, u [8]zmm32
+		for j := range 8 {
+			loParent := j + (j/4)*4
+			hiParent := loParent + 4
+			copy(s[j][:8], inCVs[2*loParent+h][:])
+			copy(s[j][8:], inCVs[2*hiParent+h][:])
+		}
+		for i := 0; i < 8; i += 2 {
+			u[i] = interleaveLo32(s[i], s[i+1])
+			u[i+1] = interleaveHi32(s[i], s[i+1])
+		}
+		for i := 0; i < 8; i += 4 {
+			s[i+0] = interleaveLo64(u[i], u[i+2])
+			s[i+1] = interleaveHi64(u[i], u[i+2])
+			s[i+2] = interleaveLo64(u[i+1], u[i+3])
+			s[i+3] = interleaveHi64(u[i+1], u[i+3])
+		}
+		for k := range 4 {
+			pmv[h*8+k] = concatPermute64(s[k], s[4+k], evenLanes64)
+			pmv[h*8+4+k] = concatPermute64(s[k], s[4+k], oddLanes64)
+		}
+	}
+	for p := range 16 {
+		for w := range 8 {
+			if got, want := pmv[w][p], inCVs[2*p][w]; got != want {
+				t.Fatalf("compressParents16 left mv[%d][%d] = %#x, want %#x", w, p, got, want)
+			}
+			if got, want := pmv[8+w][p], inCVs[2*p+1][w]; got != want {
+				t.Fatalf("compressParents16 right mv[%d][%d] = %#x, want %#x", 8+w, p, got, want)
 			}
 		}
 	}

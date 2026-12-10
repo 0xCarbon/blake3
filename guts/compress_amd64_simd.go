@@ -85,15 +85,24 @@ var (
 	// into the low and high 256-bit halves in a single VPERMI2Q stage).
 	cvLoIdx64 = [8]uint64{0, 1, 8, 9, 4, 5, 12, 13}
 	cvHiIdx64 = [8]uint64{2, 3, 10, 11, 6, 7, 14, 15}
+
+	// BLAKE3 7-round message word schedule shared across x86 SIMD kernels.
+	msgScheduleX86 = [7][16]uint8{
+		{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+		{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+		{3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+		{10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+		{12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+		{9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+		{11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+	}
 )
 
-// avx512Scratch provides 64-byte-aligned heap scratch storage (1536 bytes) for
-// 16-way and 8-way AVX-512 kernels:
-//   - mv[0..15]:  transposed 16-way message words (1024 bytes)
-//   - mv8[0..15]: transposed 8-way message words (512 bytes)
+// avx512Scratch provides 64-byte-aligned heap scratch storage (1024 bytes) for
+// 16-way AVX-512 ZMM kernels:
+//   - mv[0..15]: transposed 16-way message words (1024 bytes)
 type avx512Scratch struct {
-	mv  [16][16]uint32
-	mv8 [16][8]uint32
+	mv [16][16]uint32
 }
 
 var avx512ScratchPool = sync.Pool{
@@ -412,9 +421,8 @@ func compressParents(cvs *[MaxSIMD][8]uint32, n int, key *[8]uint32, flags uint3
 	case haveAVX512 && n <= 4:
 		compressParents4OutAVX512((*[4][8]uint32)(cvs[0:4]), (*[8][8]uint32)(cvs[0:8]), key, flags)
 	case haveAVX512:
-		sc := avx512ScratchPool.Get().(*avx512Scratch)
-		compressParents8OutAVX512WithScratch((*[8][8]uint32)(cvs[0:8]), cvs, key, flags, sc)
-		avx512ScratchPool.Put(sc)
+		compressParents4OutAVX512((*[4][8]uint32)(cvs[0:4]), (*[8][8]uint32)(cvs[0:8]), key, flags)
+		compressParents4OutAVX512((*[4][8]uint32)(cvs[4:8]), (*[8][8]uint32)(cvs[8:16]), key, flags)
 	case haveAVX2 && n == 2:
 		compressParentPairAVX2(cvs, key, flags)
 	case haveAVX2 && n <= 4:
@@ -1729,7 +1737,26 @@ func compressSubtree16CombinedAVX2(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 
 func compressFullBuffersRangeAVX2(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32) {
 	const bufsize = MaxSIMD * ChunkSize
 	sc := avx2ScratchPool.Get().(*avx2Scratch)
-	for i := range cvs {
+	var lvl [32][8]uint32
+	i := 0
+	for i+2 <= len(cvs) {
+		b0 := buf[i*bufsize:]
+		b1 := buf[(i+1)*bufsize:]
+		c0 := counter + uint64(i)*MaxSIMD
+		c1 := c0 + MaxSIMD
+		compressChunks8AVX2WithScratch((*[8][8]uint32)(lvl[0:8]), b0[:8*ChunkSize], key, c0, flags, sc)
+		compressChunks8AVX2WithScratch((*[8][8]uint32)(lvl[8:16]), b0[8*ChunkSize:16*ChunkSize], key, c0+8, flags, sc)
+		compressChunks8AVX2WithScratch((*[8][8]uint32)(lvl[16:24]), b1[:8*ChunkSize], key, c1, flags, sc)
+		compressChunks8AVX2WithScratch((*[8][8]uint32)(lvl[24:32]), b1[8*ChunkSize:16*ChunkSize], key, c1+8, flags, sc)
+		compressParents8OutAVX2WithScratch((*[8][8]uint32)(lvl[0:8]), (*[16][8]uint32)(lvl[0:16]), key, flags, sc)
+		compressParents8OutAVX2WithScratch((*[8][8]uint32)(lvl[8:16]), (*[16][8]uint32)(lvl[16:32]), key, flags, sc)
+		compressParents8OutAVX2WithScratch((*[8][8]uint32)(lvl[0:8]), (*[16][8]uint32)(lvl[0:16]), key, flags, sc)
+		compressParentPair4AVX2((*[2][8]uint32)(lvl[0:2]), (*[4][8]uint32)(lvl[0:4]), key, flags)
+		compressParentPair4AVX2((*[2][8]uint32)(lvl[2:4]), (*[4][8]uint32)(lvl[4:8]), key, flags)
+		compressParentPair4AVX2((*[2][8]uint32)(cvs[i:i+2]), (*[4][8]uint32)(lvl[0:4]), key, flags)
+		i += 2
+	}
+	for ; i < len(cvs); i++ {
 		left, right := reduceFullBufferAVX2WithScratch(buf[i*bufsize:(i+1)*bufsize], key, counter+uint64(i)*MaxSIMD, flags, sc)
 		cvs[i] = compressParentCVAVX(&left, &right, key, flags)
 	}
