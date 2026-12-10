@@ -371,6 +371,8 @@ func (s *TreeStack) pushOrFinalizeBuffersParallel(p []byte, numBufs int, chunkCo
 		top[i] = pw.slots[i].CV
 	}
 	pw.buf = nil
+	pw.key = [8]uint32{}
+	clear(pw.slots[:totalTasks])
 	parallelWorkPool.Put(pw)
 
 	if finalize && numTrees == 1 && s.Counter == 0 {
@@ -482,15 +484,18 @@ func (s *TreeStack) FinalizeTailBuffersThreads(p []byte, maxThreads int) Node {
 }
 
 // Eigentrees returns the sequence of eigentree heights that increment counter
-// to counter+chunks.
+// to counter+chunks without uint64 addition overflow.
 func Eigentrees(counter uint64, chunks uint64) iter.Seq[int] {
 	return func(yield func(int) bool) {
-		for i := counter; i < counter+chunks; {
-			bite := min(bits.TrailingZeros64(i), bits.Len64(counter+chunks-i)-1)
+		cur := counter
+		for rem := chunks; rem > 0; {
+			bite := min(bits.TrailingZeros64(cur), bits.Len64(rem)-1)
 			if !yield(bite) {
 				return
 			}
-			i += 1 << bite
+			step := uint64(1) << bite
+			cur += step
+			rem -= step
 		}
 	}
 }
@@ -582,10 +587,14 @@ func compressEigentreeSerial(buf []byte, numBufs int, key *[8]uint32, counter ui
 	panic("blake3/core: unreachable")
 }
 
-// MergeEigentree merges the chaining values of 2^n buffers, returning the
-// root node of their eigentree. It overwrites cvs.
+// MergeEigentree merges two or more subtree chaining values into the root Node
+// of their left-balanced BLAKE3 Merkle tree. It overwrites cvs and panics if
+// len(cvs) < 2.
 func MergeEigentree(cvs [][8]uint32, key *[8]uint32, flags uint32) Node {
 	n := len(cvs)
+	if n < 2 {
+		panic("blake3/core: MergeEigentree requires at least 2 chaining values")
+	}
 	if n == 2 {
 		return ParentNode(cvs[0], cvs[1], key, flags)
 	}
@@ -593,15 +602,32 @@ func MergeEigentree(cvs [][8]uint32, key *[8]uint32, flags uint32) Node {
 		return mergeEigentreeSmall(cvs, key, flags)
 	}
 	for n > MaxSIMD {
-		for i := 0; i < n; i += MaxSIMD {
+		i := 0
+		for ; i+MaxSIMD <= n; i += MaxSIMD {
 			compressParents((*[MaxSIMD][8]uint32)(cvs[i:]), MaxSIMD/2, key, flags)
 			if i > 0 {
 				copy(cvs[i/2:i/2+MaxSIMD/2], cvs[i:i+MaxSIMD/2])
 			}
 		}
-		n /= 2
+		if rem := n - i; rem > 0 {
+			outOff := i / 2
+			if pairs := rem / 2; pairs > 0 {
+				var tmp [MaxSIMD][8]uint32
+				copy(tmp[:2*pairs], cvs[i:i+2*pairs])
+				compressParents(&tmp, pairs, key, flags)
+				copy(cvs[outOff:outOff+pairs], tmp[:pairs])
+				outOff += pairs
+			}
+			if rem%2 != 0 {
+				cvs[outOff] = cvs[n-1]
+			}
+		}
+		n = (n + 1) / 2
 	}
-	return mergeSubtrees((*[MaxSIMD][8]uint32)(cvs), MaxSIMD, key, flags)
+	if n == MaxSIMD {
+		return mergeSubtrees((*[MaxSIMD][8]uint32)(cvs), MaxSIMD, key, flags)
+	}
+	return mergeEigentreeSmall(cvs[:n], key, flags)
 }
 
 func mergeEigentreeSmall(cvs [][8]uint32, key *[8]uint32, flags uint32) Node {

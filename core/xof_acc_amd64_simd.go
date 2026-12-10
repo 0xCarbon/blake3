@@ -277,7 +277,7 @@ func compressBlocksAccLoopAVX512(dst []byte, mv *[16][16]uint32, cvVec *[8][16]u
 }
 
 // -----------------------------------------------------------------------------
-// AVX2 (8-way fused XOF-accumulate, stack-local scratch with zero sync.Pool)
+// AVX2 (8-way fused XOF-accumulate, 64-byte-aligned pooled scratch)
 // -----------------------------------------------------------------------------
 
 // xofAccAVX2Scratch occupies Go's 1024-byte heap size class (928 bytes),

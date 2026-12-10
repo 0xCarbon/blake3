@@ -168,23 +168,53 @@ func TestAMD64DispatchTiers(t *testing.T) {
 				t.Fatalf("compressNode mismatch")
 			}
 
-			// CompressBlocks across counter wrap boundary.
-			for _, ctr := range []uint64{0, 7, math.MaxUint32 - 3, math.MaxUint64 - 5} {
+			// Compress aliasing: cv aliasing out[0:8], out[4:12], out[8:16] and block aliasing out.
+			for _, off := range []int{0, 4, 8} {
+				var wantAlias [16]uint32
+				cvCopy := [8]uint32(block[off : off+8])
+				blkCopy := block
+				compressNodeGeneric(&wantAlias, &cvCopy, &blkCopy, math.MaxUint32-3, 57, FlagChunkStart|FlagRoot)
+				aliasBuf := block
+				Compress(&aliasBuf, (*[8]uint32)(aliasBuf[off:off+8]), &aliasBuf, math.MaxUint32-3, 57, FlagChunkStart|FlagRoot)
+				if aliasBuf != wantAlias {
+					t.Fatalf("Compress alias(cv=out[%d:%d]) mismatch", off, off+8)
+				}
+			}
+
+			// CompressBlocks, CompressBlocksRun, CompressBlocksN, and CompressBlocksAcc across counter wrap boundaries.
+			for _, ctr := range []uint64{0, 7, (1 << 32) - 16, (1 << 32) - 15, (1 << 32) - 8, (1 << 32) - 4, (1 << 32) - 2, (1 << 32) - 1, 1 << 32, (1 << 63) - 1, math.MaxUint64 - 15} {
 				n := Node{CV: key, Block: block, Counter: ctr, BlockLen: 64, Flags: FlagRoot}
 				var gotBlocks, wantBlocks [MaxSIMD * BlockSize]byte
 				compressBlocks(&gotBlocks, n)
 				compressBlocksGeneric(&wantBlocks, n)
 				if gotBlocks != wantBlocks {
-					t.Fatalf("compressBlocks(counter=%d) mismatch", ctr)
+					t.Fatalf("compressBlocks(counter=%#x) mismatch", ctr)
 				}
-				for _, dstLen := range []int{0, 1, 31, 64, 65, 96, 128, 192, 256, 300, 512, 768, 1000, 1024, 1500} {
+				for _, dstLen := range []int{0, 1, 3, 31, 63, 64, 65, 96, 128, 192, 255, 256, 300, 512, 768, 1000, 1023, 1024, 1025, 1500, 2048, 2049} {
 					gotN := make([]byte, dstLen)
 					wantN := make([]byte, dstLen)
 					CompressBlocksN(gotN, &n)
 					compressBlocksNGeneric(wantN, &n)
 					for i := range dstLen {
 						if gotN[i] != wantN[i] {
-							t.Fatalf("CompressBlocksN(len=%d, ctr=%d)[%d]: got %x, want %x", dstLen, ctr, i, gotN[i], wantN[i])
+							t.Fatalf("CompressBlocksN(len=%d, ctr=%#x)[%d]: got %x, want %x", dstLen, ctr, i, gotN[i], wantN[i])
+						}
+					}
+				}
+				for _, dstLen := range []int{0, 1, 2, 3, 4, 63, 64, 65, 256, 512, 1023, 1024, 1025, 2048, 2049} {
+					for _, op := range []XOFAccOp{XOFAccAdd16, XOFAccSub16, XOFAccMulAdd16, XOFAccAdd32, XOFAccSub32, XOFAccMulAdd32, XOFAccOp(99)} {
+						gotAcc := make([]byte, dstLen)
+						wantAcc := make([]byte, dstLen)
+						for i := range dstLen {
+							v := byte(i*37 + 0xA5)
+							gotAcc[i], wantAcc[i] = v, v
+						}
+						CompressBlocksAcc(gotAcc, &n, op, 0x8000FFFF)
+						compressBlocksAccGeneric(wantAcc, &n, op, 0x8000FFFF)
+						for i := range dstLen {
+							if gotAcc[i] != wantAcc[i] {
+								t.Fatalf("CompressBlocksAcc(len=%d, ctr=%#x, op=%d)[%d]: got %x, want %x", dstLen, ctr, op, i, gotAcc[i], wantAcc[i])
+							}
 						}
 					}
 				}
@@ -472,6 +502,36 @@ func TestAVX512TransposeModel(t *testing.T) {
 			}
 			if got, want := pmv[8+w][p], inCVs[2*p+1][w]; got != want {
 				t.Fatalf("compressParents16 right mv[%d][%d] = %#x, want %#x", 8+w, p, got, want)
+			}
+		}
+	}
+
+	// Verify acc4x16*AVX512 / store4x16HalfAVX512 output mapping across all 16 blocks x 16 words.
+	var xofOut [MaxSIMD * BlockSize]byte
+	for half := range 2 {
+		baseWord := half * 8
+		baseOff := half * 32
+		for k := range 4 {
+			p := concatPermute64(b[baseWord+k], b[baseWord+4+k], cvLoIdx64)
+			q := concatPermute64(b[baseWord+k], b[baseWord+4+k], cvHiIdx64)
+			write8 := func(off int, words []uint32) {
+				for i, w := range words {
+					binary.LittleEndian.PutUint32(xofOut[off+i*4:], w)
+				}
+			}
+			off := k*64 + baseOff
+			write8(0*64+off, p[:8])
+			write8(8*64+off, p[8:])
+			write8(4*64+off, q[:8])
+			write8(12*64+off, q[8:])
+		}
+	}
+	for blk := range 16 {
+		for w := range 16 {
+			got := binary.LittleEndian.Uint32(xofOut[blk*64+w*4:])
+			want := uint32((blk << 8) | w)
+			if got != want {
+				t.Fatalf("acc4x16AVX512 xofOut[blk=%d][w=%d] = %#x, want %#x", blk, w, got, want)
 			}
 		}
 	}

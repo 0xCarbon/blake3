@@ -21,13 +21,24 @@ const (
 	XOFAccMulAdd32
 )
 
-// CompressBlocksAcc expands consecutive MaxSIMD*BlockSize XOF batches starting
-// from n.Counter and accumulates them directly into dst using op (and weight
-// for XOFAccMulAdd16 / XOFAccMulAdd32) without an intermediate XOF buffer.
-// len(dst) must be a multiple of MaxSIMD*BlockSize.
+// CompressBlocksAcc expands XOF output starting from n.Counter and accumulates
+// it directly into dst using op (and weight for XOFAccMulAdd16 / XOFAccMulAdd32)
+// without an intermediate XOF buffer and without mutating n.
+//
+// Full MaxSIMD*BlockSize prefixes use the fused SIMD kernels; shorter lengths
+// and trailing partial blocks are accumulated in-place without panicking.
+// Complete little-endian uint16 (2-byte) or uint32 (4-byte) lanes are updated;
+// any trailing partial lane bytes (len(dst)%2 for 16-bit ops or len(dst)%4 for
+// 32-bit ops) are left unchanged, and unrecognized op values are a no-op.
 func CompressBlocksAcc(dst []byte, n *Node, op XOFAccOp, weight uint32) {
-	if len(dst) == 0 {
+	if op > XOFAccMulAdd32 || len(dst) == 0 {
 		return
 	}
-	compressBlocksAcc(dst, n, op, weight)
+	full := len(dst) &^ (MaxSIMD*BlockSize - 1)
+	if full > 0 {
+		compressBlocksAcc(dst[:full], n, op, weight)
+	}
+	if tail := dst[full:]; len(tail) > 0 {
+		compressBlocksAccTail(tail, n, n.Counter+uint64(full/BlockSize), op, weight)
+	}
 }

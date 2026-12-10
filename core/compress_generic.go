@@ -501,11 +501,13 @@ func compressRoundsGeneric(cv *[8]uint32, block *[16]uint32, counter uint64, blo
 
 func compressNodeGeneric(out *[16]uint32, cv *[8]uint32, block *[16]uint32, counter uint64, blockLen uint32, flags uint32) {
 	s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, block, counter, blockLen, flags)
+	// Snapshot cv words before writing *out so cv aliasing out[0:8] is safe.
+	c0, c1, c2, c3, c4, c5, c6, c7 := cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7]
 	*out = [16]uint32{
 		s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11,
 		s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15,
-		s8 ^ cv[0], s9 ^ cv[1], s10 ^ cv[2], s11 ^ cv[3],
-		s12 ^ cv[4], s13 ^ cv[5], s14 ^ cv[6], s15 ^ cv[7],
+		s8 ^ c0, s9 ^ c1, s10 ^ c2, s11 ^ c3,
+		s12 ^ c4, s13 ^ c5, s14 ^ c6, s15 ^ c7,
 	}
 }
 

@@ -875,10 +875,13 @@ func compressNodeAVX(out *[16]uint32, cv *[8]uint32, block *[16]uint32, counter 
 	m3 := archsimd.LoadUint32x4(block[12:16])
 
 	a, b, c, d = roundsRowAVX(a, b, c, d, m0, m1, m2, m3)
+	// Load cv before writing out so cv aliasing out[0:8] is safe.
+	hi0 := c.Xor(archsimd.LoadUint32x4(cv[0:4]))
+	hi1 := d.Xor(archsimd.LoadUint32x4(cv[4:8]))
 	a.Xor(c).Store(out[0:4])
 	b.Xor(d).Store(out[4:8])
-	c.Xor(archsimd.LoadUint32x4(cv[0:4])).Store(out[8:12])
-	d.Xor(archsimd.LoadUint32x4(cv[4:8])).Store(out[12:16])
+	hi0.Store(out[8:12])
+	hi1.Store(out[12:16])
 }
 
 func compressCVAVX(cv *[8]uint32, block *[16]uint32, counter uint64, blockLen uint32, flags uint32) (out [8]uint32) {
@@ -996,7 +999,7 @@ func compressChunkBlocksAVX(cv *[8]uint32, blocks []byte, counter uint64, flags 
 	ivVec := archsimd.LoadUint32x4Array(&iv4)
 	r16 := archsimd.LoadInt8x16Array(&rot16Mask16)
 	r8 := archsimd.LoadInt8x16Array(&rot8Mask16)
-	dMid := makeRow3AVX(counter, BlockSize, flags)
+	dMid := makeRow3AVX(counter, BlockSize, flags&^FlagChunkStart)
 	d := dMid.Or(archsimd.LoadUint32x4Array(&row3FlagStartVec))
 
 	for ; len(blocks) >= BlockSize; blocks = blocks[BlockSize:] {

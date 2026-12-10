@@ -48,11 +48,23 @@ func accMulAdd32Word(out []byte, w, weight uint32) {
 }
 
 func compressBlocksAccGeneric(dst []byte, n *Node, op XOFAccOp, weight uint32) {
-	ctr := n.Counter
+	compressBlocksAccGenericCtr(dst, n, n.Counter, op, weight)
+}
+
+//go:noinline
+func compressBlocksAccTail(dst []byte, n *Node, ctr uint64, op XOFAccOp, weight uint32) {
+	compressBlocksAccGenericCtr(dst, n, ctr, op, weight)
+}
+
+func compressBlocksAccGenericCtr(dst []byte, n *Node, ctr uint64, op XOFAccOp, weight uint32) {
+	if op > XOFAccMulAdd32 || len(dst) == 0 {
+		return
+	}
 	cv := &n.CV
+	full := len(dst) &^ (BlockSize - 1)
 	switch op {
 	case XOFAccAdd16:
-		for off := 0; off < len(dst); off += BlockSize {
+		for off := 0; off < full; off += BlockSize {
 			s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &n.Block, ctr, n.BlockLen, n.Flags)
 			out := dst[off : off+BlockSize]
 			_ = out[BlockSize-1]
@@ -67,7 +79,7 @@ func compressBlocksAccGeneric(dst []byte, n *Node, op XOFAccOp, weight uint32) {
 			ctr++
 		}
 	case XOFAccSub16:
-		for off := 0; off < len(dst); off += BlockSize {
+		for off := 0; off < full; off += BlockSize {
 			s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &n.Block, ctr, n.BlockLen, n.Flags)
 			out := dst[off : off+BlockSize]
 			_ = out[BlockSize-1]
@@ -83,7 +95,7 @@ func compressBlocksAccGeneric(dst []byte, n *Node, op XOFAccOp, weight uint32) {
 		}
 	case XOFAccMulAdd16:
 		w16 := uint16(weight)
-		for off := 0; off < len(dst); off += BlockSize {
+		for off := 0; off < full; off += BlockSize {
 			s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &n.Block, ctr, n.BlockLen, n.Flags)
 			out := dst[off : off+BlockSize]
 			_ = out[BlockSize-1]
@@ -106,7 +118,7 @@ func compressBlocksAccGeneric(dst []byte, n *Node, op XOFAccOp, weight uint32) {
 			ctr++
 		}
 	case XOFAccAdd32:
-		for off := 0; off < len(dst); off += BlockSize {
+		for off := 0; off < full; off += BlockSize {
 			s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &n.Block, ctr, n.BlockLen, n.Flags)
 			out := dst[off : off+BlockSize]
 			_ = out[BlockSize-1]
@@ -121,7 +133,7 @@ func compressBlocksAccGeneric(dst []byte, n *Node, op XOFAccOp, weight uint32) {
 			ctr++
 		}
 	case XOFAccSub32:
-		for off := 0; off < len(dst); off += BlockSize {
+		for off := 0; off < full; off += BlockSize {
 			s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &n.Block, ctr, n.BlockLen, n.Flags)
 			out := dst[off : off+BlockSize]
 			_ = out[BlockSize-1]
@@ -136,7 +148,7 @@ func compressBlocksAccGeneric(dst []byte, n *Node, op XOFAccOp, weight uint32) {
 			ctr++
 		}
 	case XOFAccMulAdd32:
-		for off := 0; off < len(dst); off += BlockSize {
+		for off := 0; off < full; off += BlockSize {
 			s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &n.Block, ctr, n.BlockLen, n.Flags)
 			out := dst[off : off+BlockSize]
 			_ = out[BlockSize-1]
@@ -157,6 +169,38 @@ func compressBlocksAccGeneric(dst []byte, n *Node, op XOFAccOp, weight uint32) {
 			accMulAdd32Word(out[56:], s14^cv[6], weight)
 			accMulAdd32Word(out[60:], s15^cv[7], weight)
 			ctr++
+		}
+	}
+	if tail := dst[full:]; len(tail) > 0 {
+		var blk [BlockSize]byte
+		s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &n.Block, ctr, n.BlockLen, n.Flags)
+		putDigest64(&blk, cv, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
+		switch op {
+		case XOFAccAdd16:
+			for i := 0; i+2 <= len(tail); i += 2 {
+				binary.LittleEndian.PutUint16(tail[i:], binary.LittleEndian.Uint16(tail[i:])+binary.LittleEndian.Uint16(blk[i:]))
+			}
+		case XOFAccSub16:
+			for i := 0; i+2 <= len(tail); i += 2 {
+				binary.LittleEndian.PutUint16(tail[i:], binary.LittleEndian.Uint16(tail[i:])-binary.LittleEndian.Uint16(blk[i:]))
+			}
+		case XOFAccMulAdd16:
+			w16 := uint16(weight)
+			for i := 0; i+2 <= len(tail); i += 2 {
+				binary.LittleEndian.PutUint16(tail[i:], binary.LittleEndian.Uint16(tail[i:])+binary.LittleEndian.Uint16(blk[i:])*w16)
+			}
+		case XOFAccAdd32:
+			for i := 0; i+4 <= len(tail); i += 4 {
+				binary.LittleEndian.PutUint32(tail[i:], binary.LittleEndian.Uint32(tail[i:])+binary.LittleEndian.Uint32(blk[i:]))
+			}
+		case XOFAccSub32:
+			for i := 0; i+4 <= len(tail); i += 4 {
+				binary.LittleEndian.PutUint32(tail[i:], binary.LittleEndian.Uint32(tail[i:])-binary.LittleEndian.Uint32(blk[i:]))
+			}
+		case XOFAccMulAdd32:
+			for i := 0; i+4 <= len(tail); i += 4 {
+				binary.LittleEndian.PutUint32(tail[i:], binary.LittleEndian.Uint32(tail[i:])+binary.LittleEndian.Uint32(blk[i:])*weight)
+			}
 		}
 	}
 }
