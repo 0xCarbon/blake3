@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a defect, panic, build failure, spec divergence, or SIMD/scalar mismatch.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug. Please verify against the latest commit
+        on `main`. For security vulnerabilities, **do not** open a public issue;
+        use [GitHub Security Advisories](https://github.com/0xCarbon/blake3/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: Version or Commit SHA
+      description: Release tag or `git rev-parse --short HEAD`.
+      placeholder: "e.g. v1.0.0 or commit 07d959a"
+    validations:
+      required: true
+  - type: input
+    id: go_version
+    attributes:
+      label: Go Version
+      description: Output of `go version`.
+      placeholder: "go version go1.27.5 linux/amd64"
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Build Profile (GOEXPERIMENT)
+      options:
+        - GOEXPERIMENT=simd
+        - GOEXPERIMENT= (scalar)
+        - Both simd and scalar
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target GOOS/GOARCH and CPU / Runtime
+      description: Include CPU model (or Node/Wasmtime version for WASM) and any `GODEBUG` flags.
+      placeholder: "linux/amd64 (AMD Ryzen 9 9950X, GODEBUG=cpu.avx512f=off)"
+    validations:
+      required: true
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal Go Reproducer
+      description: Provide a minimal Go test or program that reliably reproduces the issue.
+      render: go
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior / Output
+      description: Include full test output, stack trace, or error message.
+      render: shell
+    validations:
+      required: true

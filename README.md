@@ -1,6 +1,9 @@
 # blake3
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/0xCarbon/blake3.svg)](https://pkg.go.dev/badge/github.com/0xCarbon/blake3)
+[![CI](https://github.com/0xCarbon/blake3/actions/workflows/ci.yml/badge.svg?event=push)](https://github.com/0xCarbon/blake3/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/0xCarbon/blake3.svg)](https://pkg.go.dev/github.com/0xCarbon/blake3)
+[![Go Version](https://img.shields.io/badge/Go-%3E%3D1.27.5-00ADD8.svg)](https://go.dev/dl/)
+[![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0%20OR%20MIT-blue.svg)](LICENSE-APACHE)
 
 High-performance [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) cryptographic
 hashing, [Bao](https://github.com/oconnor663/bao) verified streaming with
@@ -318,20 +321,66 @@ make bench-scalar BENCH_COUNT=6
 
 ## Development
 
+### Go Quality and Verification Targets (Pure Go, `CGO_ENABLED=0`)
+
 ```sh
-make check   # fmt-check, modernize-check (go fix -diff), golangci-lint v2, vet, docs-check, check-deps, and test (SIMD + scalar)
-make fix     # apply Go 1.27 modernization (go fix) and gofmt -s formatting
-make ci      # check, race detector (both profiles), and 22-target cross-check (incl. riscv64 & big-endian s390x)
-make fuzz    # run all 8 Fuzz targets (default FUZZTIME=10s per target)
-make race    # go test -race (SIMD + scalar)
-make bench   # run benchmarks with -benchmem
+make setup    # warm pinned golangci-lint v2 tool binary and enable .githooks
+make check    # fmt-check, modernize-check (go fix -diff), golangci-lint v2, vet, docs-check, check-deps, and test (SIMD + scalar)
+make fix      # apply Go 1.27 modernization (go fix) and gofmt -s formatting
+make ci       # check, race detector (both profiles), and 22-target cross-check (incl. riscv64 & big-endian s390x)
+make fuzz     # run all 8 Fuzz targets (default FUZZTIME=10s per target)
+make race     # go test -race (SIMD + scalar)
+make bench    # run benchmarks with -benchmem
+make bench-ab # interleaved A/B benchmark loop (OLD_BIN=dist/old.test [NEW_BIN=dist/new.test])
+make api-docs # launch local Go package documentation server (go doc -http)
+```
+
+### Documentation Site Targets (Isolated Astro Starlight Workspace)
+
+The Starlight documentation site under `docs/` uses Node.js (`>= 22.12.0`)
+locked in `package-lock.json` strictly as a build-time documentation tool.
+`make check` and `make ci` remain 100% pure Go and never require Node.
+
+```sh
+npm ci                # install isolated Starlight documentation dependencies
+make docs             # start the local Astro Starlight dev server (npm run dev)
+make docs-site-check  # run Astro and TypeScript diagnostics (npm run check)
+make docs-build       # build dist/site/ and verify HTML links, fragments, and Pagefind index (npm run build)
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for repository layout, SIMD dispatch,
-and parallelism details, [CONTRIBUTING.md](CONTRIBUTING.md) for contribution
-guidelines, and [SECURITY.md](SECURITY.md) for the security policy.
+and parallelism details, and [CHANGELOG.md](CHANGELOG.md) for release history.
+
+## Contributing
+
+Contributions are focused on **bug fixes, conformance/correctness tests,
+performance improvements (with interleaved A/B benchmark evidence),
+documentation, and platform enablement**. New features and exported API
+additions carry permanent maintenance cost (*"free as in puppy"*) and require
+an approved **Feature Proposal** issue before any code is written.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines.
+
+## Security
+
+Report security vulnerabilities **exclusively** via
+[GitHub Security Advisories](https://github.com/0xCarbon/blake3/security/advisories/new)
+(do not open public issues; there is no email fallback). Please allow up to
+**30 days** for an initial response and triage.
+
+See [SECURITY.md](SECURITY.md) for the full policy and threat model across
+`blake3`, `core`, `bao`, and `lthash`.
+
+## Code of Conduct
+
+Participation in this project is governed by the
+[Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
-Dual-licensed under the [Apache License 2.0](LICENSE-APACHE) and the
-[MIT License](LICENSE-MIT).
+Dual-licensed under either of:
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option.

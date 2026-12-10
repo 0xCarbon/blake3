@@ -1,0 +1,13 @@
+version: 2
+# Note: tools/golangci-lint.mod is a custom-named Go 1.24+ tool modfile
+# updated explicitly via:
+#   go get -tool -modfile=tools/golangci-lint.mod github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version>
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly

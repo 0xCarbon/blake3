@@ -1,0 +1,44 @@
+---
+title: blake3
+description: High-performance pure-Go BLAKE3 hashing, Bao verified streaming, and LtHash homomorphic multiset hashing — Go >= 1.27.5, CGO_ENABLED=0, simd/archsimd.
+template: splash
+editUrl: false
+prev: false
+next: false
+hero:
+  title: Pure Go BLAKE3.<br /><em>SIMD-accelerated, zero deps.</em>
+  tagline: Cryptographic hashing, Bao verified streaming with O(log N) range proofs, and LtHash homomorphic multiset hashing in 100% pure Go 1.27.5+ with simd/archsimd and bit-identical scalar parity.
+  actions:
+    - text: Get started
+      link: getting-started/
+      icon: right-arrow
+    - text: Read architecture
+      link: architecture/
+      variant: secondary
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+<CardGrid>
+  <Card title="100% Pure Go, Zero External Deps" icon="rocket">
+    Targets Go 1.27.5+ with `CGO_ENABLED=0`, zero third-party Go modules, zero
+    `unsafe`, zero `cgo`, and zero assembly — audited across 20 target
+    configurations by `make check-deps`.
+  </Card>
+  <Card title="Direct simd/archsimd + Scalar Parity" icon="setting">
+    `GOEXPERIMENT=simd` accelerates AVX-512, AVX2, AVX, NEON, and WASM SIMD128
+    strictly inside `core/*_simd.go` and `lthash/*_simd.go`, matching plain
+    `go build` scalar outputs bit-for-bit on every architecture.
+  </Card>
+  <Card title="BLAKE3, Bao & LtHash Included" icon="list-format">
+    Shipped as one module covering [BLAKE3 hashing](guides/blake3/),
+    [Bao verified streaming](guides/bao/) with O(log N) `io.ReaderAt` range
+    proofs, [LtHash16/32](guides/lthash/) homomorphic multisets, and exported
+    `core/` primitives.
+  </Card>
+  <Card title="Allocation-Disciplined & Parallel" icon="open-book">
+    Small and medium paths run with zero heap allocations, while large inputs
+    and XOF reads (`>= 128 KiB`) fan out across cores in a single barrier with
+    caller-controlled thread caps.
+  </Card>
+</CardGrid>
