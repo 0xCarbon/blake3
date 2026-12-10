@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+package lthash_test
+
+import (
+	"fmt"
+
+	"github.com/0xCarbon/blake3"
+	"github.com/0xCarbon/blake3/lthash"
+)
+
+func ExampleHash16() {
+	const ctx = "example.com 2026-01-01 inventory multiset v1"
+
+	// Two replicas insert the same records in different orders.
+	replicaA := lthash.New16(ctx)
+	replicaA.AddString("row:1")
+	replicaA.AddString("row:2")
+	replicaA.AddString("row:3")
+
+	replicaB := lthash.New16(ctx)
+	replicaB.AddString("row:3")
+	replicaB.AddString("row:1")
+	replicaB.AddString("row:2")
+
+	fmt.Println("equal after out-of-order inserts:", replicaA.Equal(replicaB))
+	fmt.Println("checksums match:", replicaA.Checksum() == replicaB.Checksum())
+
+	// Incremental O(1) delete without re-hashing the remaining rows.
+	replicaA.RemoveString("row:2")
+	replicaB.RemoveString("row:2")
+	fmt.Println("equal after delete:", replicaA.Equal(replicaB))
+
+	// Output:
+	// equal after out-of-order inserts: true
+	// checksums match: true
+	// equal after delete: true
+}
+
+func ExampleHash32_AddWeighted() {
+	const ctx = "example.com 2026-01-01 zset ledger v1"
+
+	// Signed Z-set updates using O(1) modular multiply-accumulate.
+	batch := lthash.New32(ctx)
+	batch.AddWeighted([]byte("sku:apple"), 5)
+	batch.AddWeighted([]byte("sku:apple"), -2)
+
+	incremental := lthash.New32(ctx)
+	incremental.Add([]byte("sku:apple"))
+	incremental.Add([]byte("sku:apple"))
+	incremental.Add([]byte("sku:apple"))
+
+	fmt.Println("weighted matches repeated adds:", batch.Equal(incremental))
+
+	// Output:
+	// weighted matches repeated adds: true
+}
+
+func ExampleNewKeyed16() {
+	var key [32]byte
+	copy(key[:], "super-secret-32-byte-key-0123456")
+
+	// Stream a large item through a keyed BLAKE3 hasher and feed it via AddHash.
+	src := lthash.NewKeyed16(&key)
+	ih := blake3.New(32, key[:])
+	_, _ = ih.Write([]byte("chunk-1:"))
+	_, _ = ih.Write([]byte("chunk-2"))
+	src.AddHash(ih)
+
+	// Serialize the 2056-byte secret-free state and restore into a keyed peer.
+	wire, err := src.MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	peer := lthash.NewKeyed16(&key)
+	if err := peer.UnmarshalBinary(wire); err != nil {
+		panic(err)
+	}
+
+	// Peer's single-shot Add matches the streamed AddHash bit-for-bit.
+	peer.Remove([]byte("chunk-1:chunk-2"))
+	fmt.Println("wire bytes:", len(wire))
+	fmt.Println("empty after remove:", peer.Equal(lthash.NewKeyed16(&key)))
+
+	// Output:
+	// wire bytes: 2056
+	// empty after remove: true
+}
