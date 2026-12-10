@@ -154,7 +154,15 @@ func (s *TreeStack) mergeFinalCV(cv [8]uint32) Node {
 	return n
 }
 
-const maxEigentreeSubtrees = 128
+const (
+	// minParallelBufs is the minimum number of 16 KiB buffers (128 KiB) before
+	// spawning parallel workers. Keeping <= 64 KiB (<= 4 buffers) serial avoids
+	// goroutine/synchronization overhead (verified on both Zen 5 AVX-512 and
+	// 20-core ARM64 GB10) and preserves 0 allocs/op through 64 KiB on all
+	// architectures.
+	minParallelBufs      = 8
+	maxEigentreeSubtrees = 128
+)
 
 type eigentreePlan struct {
 	bufOff int
@@ -255,11 +263,12 @@ func (s *TreeStack) pushOrFinalizeBuffersSerial(p []byte, numBufs int, chunkCoun
 	return Node{}
 }
 
-// pushOrFinalizeBuffersParallel partitions numBufs >= 2*minBufsPerWorker full
+// pushOrFinalizeBuffersParallel partitions numBufs >= minParallelBufs full
 // buffers from any MaxSIMD-aligned s.Counter into <= 128 aligned power-of-2
-// work units, executes one hybrid static/dynamic work-stealing goroutine wave
-// with a single wg.Wait barrier, and folds the resulting CVs left-to-right onto
-// s using vectorized MergeEigentree.
+// work units (down to minBufsPerWorker buffers each), executes one hybrid
+// static/dynamic work-stealing goroutine wave with a single wg.Wait barrier,
+// and folds the resulting CVs left-to-right onto s using vectorized
+// MergeEigentree.
 //
 //go:noinline
 func (s *TreeStack) pushOrFinalizeBuffersParallel(p []byte, numBufs int, chunkCounter uint64, procs int, finalize bool) Node {
@@ -412,8 +421,8 @@ func (s *TreeStack) pushOrFinalizeBuffers(p []byte, numBufs int, chunkCounter ui
 		s.PushSubtree(ChainingValue(n), bufHeight)
 		return Node{}
 	}
-	if numBufs < 2*minBufsPerWorker {
-		var stackCVs [2*minBufsPerWorker - 1][8]uint32
+	if numBufs < minParallelBufs {
+		var stackCVs [minParallelBufs - 1][8]uint32
 		cvs := stackCVs[:numBufs]
 		compressFullBuffersRange(cvs, p[:numBufs*bufsize], &s.Key, chunkCounter, s.Flags)
 		if !finalize {

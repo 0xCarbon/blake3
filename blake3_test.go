@@ -10,7 +10,6 @@ import (
 	"math/rand"
 	"os"
 	"reflect"
-	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -666,7 +665,6 @@ func TestSingleShotAndHasherZeroAllocs(t *testing.T) {
 	in32K := testInput[:32768]
 	in64K := testInput[:65536]
 	longCtx := string(testInput[:2000])
-	serial64K := runtime.GOARCH != "arm64" || runtime.GOMAXPROCS(0) == 1
 
 	if n := testing.AllocsPerRun(20, func() { out32 = blake3.Sum256(in32K) }); n != 0 {
 		t.Fatalf("Sum256(32KiB): got %v allocs/op, want 0", n)
@@ -674,10 +672,8 @@ func TestSingleShotAndHasherZeroAllocs(t *testing.T) {
 	if n := testing.AllocsPerRun(20, func() { out32 = blake3.Sum256Threads(in64K, 1) }); n != 0 {
 		t.Fatalf("Sum256Threads(64KiB, 1): got %v allocs/op, want 0", n)
 	}
-	if serial64K {
-		if n := testing.AllocsPerRun(20, func() { out32 = blake3.Sum256(in64K) }); n != 0 {
-			t.Fatalf("Sum256(64KiB): got %v allocs/op, want 0", n)
-		}
+	if n := testing.AllocsPerRun(20, func() { out32 = blake3.Sum256(in64K) }); n != 0 {
+		t.Fatalf("Sum256(64KiB): got %v allocs/op, want 0", n)
 	}
 	if n := testing.AllocsPerRun(20, func() { out64 = blake3.Sum512(in64) }); n != 0 {
 		t.Fatalf("Sum512(64B): got %v allocs/op, want 0", n)
@@ -691,10 +687,8 @@ func TestSingleShotAndHasherZeroAllocs(t *testing.T) {
 	if n := testing.AllocsPerRun(20, func() { out64 = blake3.Sum512Threads(in64K, 1) }); n != 0 {
 		t.Fatalf("Sum512Threads(64KiB, 1): got %v allocs/op, want 0", n)
 	}
-	if serial64K {
-		if n := testing.AllocsPerRun(20, func() { out64 = blake3.Sum512(in64K) }); n != 0 {
-			t.Fatalf("Sum512(64KiB): got %v allocs/op, want 0", n)
-		}
+	if n := testing.AllocsPerRun(20, func() { out64 = blake3.Sum512(in64K) }); n != 0 {
+		t.Fatalf("Sum512(64KiB): got %v allocs/op, want 0", n)
 	}
 	if n := testing.AllocsPerRun(20, func() { blake3.DeriveKey(out32[:], "short ctx", in64) }); n != 0 {
 		t.Fatalf("DeriveKey(short ctx, 32B): got %v allocs/op, want 0", n)
@@ -1077,7 +1071,6 @@ func TestKeyedStringAndThreadsZeroAllocs(t *testing.T) {
 	str1K := string(in1K)
 	str16K := string(in16K)
 	str64K := string(in64K)
-	serial64K := runtime.GOARCH != "arm64" || runtime.GOMAXPROCS(0) == 1
 
 	big1M := make([]byte, 1<<20)
 	bigNonPow2 := make([]byte, 2<<20+777)
@@ -1085,23 +1078,15 @@ func TestKeyedStringAndThreadsZeroAllocs(t *testing.T) {
 	if n := testing.AllocsPerRun(20, func() { blake3.Sum256Into(&out32, in32K) }); n != 0 {
 		t.Fatalf("Sum256Into(32KiB): got %v allocs/op, want 0", n)
 	}
-	for name, in := range map[string][]byte{"64B": in64, "1KiB": in1K, "16KiB": in16K, "32KiB": in32K} {
+	if n := testing.AllocsPerRun(20, func() { blake3.Sum256Into(&out32, in64K) }); n != 0 {
+		t.Fatalf("Sum256Into(64KiB): got %v allocs/op, want 0", n)
+	}
+	for name, in := range map[string][]byte{"64B": in64, "1KiB": in1K, "16KiB": in16K, "32KiB": in32K, "64KiB": in64K} {
 		if n := testing.AllocsPerRun(20, func() { out32 = blake3.KeyedSum256(&key, in) }); n != 0 {
 			t.Fatalf("KeyedSum256(%s): got %v allocs/op, want 0", name, n)
 		}
 		if n := testing.AllocsPerRun(20, func() { out64 = blake3.KeyedSum512(&key, in) }); n != 0 {
 			t.Fatalf("KeyedSum512(%s): got %v allocs/op, want 0", name, n)
-		}
-	}
-	if serial64K {
-		if n := testing.AllocsPerRun(20, func() { blake3.Sum256Into(&out32, in64K) }); n != 0 {
-			t.Fatalf("Sum256Into(64KiB): got %v allocs/op, want 0", n)
-		}
-		if n := testing.AllocsPerRun(20, func() { out32 = blake3.KeyedSum256(&key, in64K) }); n != 0 {
-			t.Fatalf("KeyedSum256(64KiB): got %v allocs/op, want 0", n)
-		}
-		if n := testing.AllocsPerRun(20, func() { out64 = blake3.KeyedSum512(&key, in64K) }); n != 0 {
-			t.Fatalf("KeyedSum512(64KiB): got %v allocs/op, want 0", n)
 		}
 	}
 	for name, s := range map[string]string{"64B": str64, "1KiB": str1K, "16KiB": str16K, "64KiB": str64K} {
@@ -1889,7 +1874,6 @@ func TestKeyDeriverZeroAllocs(t *testing.T) {
 	in1K := testInput[:1024]
 	in32K := testInput[:32768]
 	in64K := testInput[:65536]
-	serial64K := runtime.GOARCH != "arm64" || runtime.GOMAXPROCS(0) == 1
 
 	var kd blake3.KeyDeriver
 	var out32 [32]byte
@@ -1906,10 +1890,7 @@ func TestKeyDeriverZeroAllocs(t *testing.T) {
 	}
 	kd = blake3.NewKeyDeriver(shortCtx)
 
-	inputs := map[string][]byte{"32B": in32, "64B": in64, "1KiB": in1K, "32KiB": in32K}
-	if serial64K {
-		inputs["64KiB"] = in64K
-	}
+	inputs := map[string][]byte{"32B": in32, "64B": in64, "1KiB": in1K, "32KiB": in32K, "64KiB": in64K}
 	for name, in := range inputs {
 		if n := testing.AllocsPerRun(20, func() { out32 = kd.Derive32(in) }); n != 0 {
 			t.Fatalf("KeyDeriver.Derive32(%s): got %v allocs/op, want 0", name, n)

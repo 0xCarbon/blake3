@@ -5,7 +5,8 @@
 package core
 
 // minBufsPerWorker is the fewest 16 KiB buffers worth assigning to a parallel
-// worker. On ARM64 (4-way NEON), single-threaded 64 KiB takes ~30 us, so
-// fanning out at 4 buffers (64 KiB = 2 buffers/worker) doubles throughput on
-// multi-core hosts while keeping <= 32 KiB zero-alloc serial.
+// worker once an input crosses minParallelBufs (128 KiB). On multi-core ARM64
+// (4-way NEON), splitting >= 128 KiB inputs into 32 KiB (2-buffer) tasks
+// improves load balance across heterogeneous cores (+46% at 1 MiB on 20-core
+// GB10) while <= 64 KiB stays serial with 0 allocs/op.
 const minBufsPerWorker = 2
