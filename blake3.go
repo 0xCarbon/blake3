@@ -534,19 +534,43 @@ func Sum512Threads(b []byte, maxThreads int) (out [64]byte) {
 }
 
 // KeyedSum256 returns the 256-bit BLAKE3 keyed hash (MAC) of b under the
-// 32-byte key with zero heap allocations for inputs under 128 KiB.
+// 32-byte key with zero heap allocations below the parallel threshold
+// (under 128 KiB on amd64; under 64 KiB on arm64).
 func KeyedSum256(key *[32]byte, b []byte) (out [32]byte) {
-	keyCV := core.BytesToCV(key[:])
-	sum256CVInto(&out, &keyCV, b, core.FlagKeyedHash, 0)
+	if len(b) <= core.BlockSize {
+		core.Sum256BlockKeyBytesInto(&out, key, b, core.FlagKeyedHash)
+		return out
+	}
+	if len(b) <= core.ChunkSize {
+		core.Sum256ChunkKeyBytesInto(&out, key, b, core.FlagKeyedHash)
+		return out
+	}
+	keyedSum256Large(&out, key, b)
 	return out
 }
 
-// KeyedSum512 returns the 512-bit BLAKE3 keyed hash (MAC) of b under the
-// 32-byte key with zero heap allocations for inputs under 128 KiB.
-func KeyedSum512(key *[32]byte, b []byte) (out [64]byte) {
+//go:noinline
+func keyedSum256Large(out *[32]byte, key *[32]byte, b []byte) {
 	keyCV := core.BytesToCV(key[:])
-	sum512CVInto(&out, &keyCV, b, core.FlagKeyedHash, 0)
+	sum256CVLargeInto(out, &keyCV, b, core.FlagKeyedHash, 0)
+}
+
+// KeyedSum512 returns the 512-bit BLAKE3 keyed hash (MAC) of b under the
+// 32-byte key with zero heap allocations below the parallel threshold
+// (under 128 KiB on amd64; under 64 KiB on arm64).
+func KeyedSum512(key *[32]byte, b []byte) (out [64]byte) {
+	if len(b) <= core.BlockSize {
+		core.Sum512BlockKeyBytesInto(&out, key, b, core.FlagKeyedHash)
+		return out
+	}
+	keyedSum512Large(&out, key, b)
 	return out
+}
+
+//go:noinline
+func keyedSum512Large(out *[64]byte, key *[32]byte, b []byte) {
+	keyCV := core.BytesToCV(key[:])
+	sum512CVLargeInto(out, &keyCV, b, core.FlagKeyedHash, 0)
 }
 
 // DeriveKey derives a subkey from ctx and srcKey. ctx should be hardcoded,

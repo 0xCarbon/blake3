@@ -166,14 +166,16 @@ func NewKeyDeriver(ctx string) KeyDeriver {
 
 // Derive derives len(dst) subkey bytes from keyMaterial under d's context,
 // producing output identical to [DeriveKey](dst, ctx, keyMaterial).
-// It performs zero heap allocations for inputs under 128 KiB.
+// It performs zero heap allocations below the parallel threshold (under 128 KiB
+// on amd64; under 64 KiB on arm64).
 func (d KeyDeriver) Derive(dst, keyMaterial []byte) {
 	sumXOFCV(dst, &d.cv, keyMaterial, core.FlagDeriveKeyMaterial, 0)
 }
 
 // Derive32 derives a 32-byte subkey from keyMaterial under d's context,
 // producing output identical to [DeriveKey](out[:], ctx, keyMaterial).
-// It performs zero heap allocations for inputs under 128 KiB.
+// It performs zero heap allocations below the parallel threshold (under 128 KiB
+// on amd64; under 64 KiB on arm64).
 func (d KeyDeriver) Derive32(keyMaterial []byte) (out [32]byte) {
 	sum256CVInto(&out, &d.cv, keyMaterial, core.FlagDeriveKeyMaterial, 0)
 	return out

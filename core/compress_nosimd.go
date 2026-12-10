@@ -22,12 +22,27 @@ func sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
 	sum512BlockCVIntoGeneric(out, cv, b, flags)
 }
 
+func sum256BlockKeyBytesInto(out *[32]byte, key *[32]byte, b []byte, flags uint32) {
+	cv := BytesToCV(key[:])
+	sum256BlockCVIntoGeneric(out, &cv, b, flags)
+}
+
+func sum512BlockKeyBytesInto(out *[64]byte, key *[32]byte, b []byte, flags uint32) {
+	cv := BytesToCV(key[:])
+	sum512BlockCVIntoGeneric(out, &cv, b, flags)
+}
+
 func sum256ChunkInto(out *[32]byte, b []byte) {
 	sum256ChunkIntoGeneric(out, b)
 }
 
 func sum256ChunkCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
 	sum256ChunkCVIntoGeneric(out, cv, b, flags)
+}
+
+func sum256ChunkKeyBytesInto(out *[32]byte, key *[32]byte, b []byte, flags uint32) {
+	cv := BytesToCV(key[:])
+	sum256ChunkCVIntoGeneric(out, &cv, b, flags)
 }
 
 func compressCVBlock(cv *[8]uint32, b []byte, flags uint32) [8]uint32 {

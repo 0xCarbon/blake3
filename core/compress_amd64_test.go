@@ -190,7 +190,8 @@ func TestAMD64DispatchTiers(t *testing.T) {
 				}
 			}
 
-			// Direct-CV byte-to-SIMD primitives across all block/chunk boundaries.
+			// Direct-CV and direct-key-bytes byte-to-SIMD primitives across all block/chunk boundaries.
+			keyBytes := CVToBytes(key)
 			for _, fl := range []uint32{0, FlagKeyedHash, FlagDeriveKeyMaterial, FlagDeriveKeyContext} {
 				for _, n := range []int{0, 1, 31, 32, 63, 64} {
 					var got256, want256 [32]byte
@@ -199,11 +200,21 @@ func TestAMD64DispatchTiers(t *testing.T) {
 					if got256 != want256 {
 						t.Fatalf("Sum256BlockCVInto(len=%d, flags=%d): got %x, want %x", n, fl, got256, want256)
 					}
+					var gotKey256 [32]byte
+					Sum256BlockKeyBytesInto(&gotKey256, &keyBytes, buf[:n], fl)
+					if gotKey256 != want256 {
+						t.Fatalf("Sum256BlockKeyBytesInto(len=%d, flags=%d): got %x, want %x", n, fl, gotKey256, want256)
+					}
 					var got512, want512 [64]byte
 					Sum512BlockCVInto(&got512, &key, buf[:n], fl)
 					sum512BlockCVIntoGeneric(&want512, &key, buf[:n], fl)
 					if got512 != want512 {
 						t.Fatalf("Sum512BlockCVInto(len=%d, flags=%d): got %x, want %x", n, fl, got512, want512)
+					}
+					var gotKey512 [64]byte
+					Sum512BlockKeyBytesInto(&gotKey512, &keyBytes, buf[:n], fl)
+					if gotKey512 != want512 {
+						t.Fatalf("Sum512BlockKeyBytesInto(len=%d, flags=%d): got %x, want %x", n, fl, gotKey512, want512)
 					}
 					gotCV := CompressCVBlock(&key, buf[:n], fl|FlagChunkStart|FlagChunkEnd|FlagRoot)
 					wantCV := compressCVBlockGeneric(&key, buf[:n], fl|FlagChunkStart|FlagChunkEnd|FlagRoot)
@@ -217,6 +228,11 @@ func TestAMD64DispatchTiers(t *testing.T) {
 					sum256ChunkCVIntoGeneric(&want256, &key, buf[:n], fl)
 					if got256 != want256 {
 						t.Fatalf("Sum256ChunkCVInto(len=%d, flags=%d): got %x, want %x", n, fl, got256, want256)
+					}
+					var gotKey256 [32]byte
+					Sum256ChunkKeyBytesInto(&gotKey256, &keyBytes, buf[:n], fl)
+					if gotKey256 != want256 {
+						t.Fatalf("Sum256ChunkKeyBytesInto(len=%d, flags=%d): got %x, want %x", n, fl, gotKey256, want256)
 					}
 				}
 			}

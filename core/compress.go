@@ -67,6 +67,22 @@ func Sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
 	sum512BlockCVInto(out, cv, b, flags)
 }
 
+// Sum256BlockKeyBytesInto writes the 256-bit BLAKE3 digest of a single root
+// block (0 <= len(b) <= BlockSize) with a 32-byte little-endian key and domain
+// flags directly into out. FlagChunkStart|FlagChunkEnd|FlagRoot are ORed with
+// flags.
+func Sum256BlockKeyBytesInto(out *[32]byte, key *[32]byte, b []byte, flags uint32) {
+	sum256BlockKeyBytesInto(out, key, b, flags)
+}
+
+// Sum512BlockKeyBytesInto writes the 512-bit BLAKE3 digest of a single root
+// block (0 <= len(b) <= BlockSize) with a 32-byte little-endian key and domain
+// flags directly into out. FlagChunkStart|FlagChunkEnd|FlagRoot are ORed with
+// flags.
+func Sum512BlockKeyBytesInto(out *[64]byte, key *[32]byte, b []byte, flags uint32) {
+	sum512BlockKeyBytesInto(out, key, b, flags)
+}
+
 // Sum256ChunkInto writes the unkeyed 256-bit BLAKE3 digest of a single chunk
 // (len(b) <= ChunkSize) directly into out, avoiding intermediate copies.
 func Sum256ChunkInto(out *[32]byte, b []byte) {
@@ -78,6 +94,13 @@ func Sum256ChunkInto(out *[32]byte, b []byte) {
 // directly into out.
 func Sum256ChunkCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
 	sum256ChunkCVInto(out, cv, b, flags)
+}
+
+// Sum256ChunkKeyBytesInto writes the 256-bit BLAKE3 digest of a single root
+// chunk (0 <= len(b) <= ChunkSize) with a 32-byte little-endian key and domain
+// flags directly into out.
+func Sum256ChunkKeyBytesInto(out *[32]byte, key *[32]byte, b []byte, flags uint32) {
+	sum256ChunkKeyBytesInto(out, key, b, flags)
 }
 
 // CompressCVBlock compresses a single byte block (0 <= len(b) <= BlockSize)

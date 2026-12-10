@@ -38,12 +38,35 @@ func sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
 	sum512BlockCVIntoGeneric(out, cv, b, flags)
 }
 
+func loadKeyBytes4Way(cv *[8]uint32, key *[32]byte) {
+	archsimd.LoadUint8x16(key[0:16]).ReshapeToUint32s().Store(cv[0:4])
+	archsimd.LoadUint8x16(key[16:32]).ReshapeToUint32s().Store(cv[4:8])
+}
+
+func sum256BlockKeyBytesInto(out *[32]byte, key *[32]byte, b []byte, flags uint32) {
+	var cv [8]uint32
+	loadKeyBytes4Way(&cv, key)
+	sum256BlockCVIntoGeneric(out, &cv, b, flags)
+}
+
+func sum512BlockKeyBytesInto(out *[64]byte, key *[32]byte, b []byte, flags uint32) {
+	var cv [8]uint32
+	loadKeyBytes4Way(&cv, key)
+	sum512BlockCVIntoGeneric(out, &cv, b, flags)
+}
+
 func sum256ChunkInto(out *[32]byte, b []byte) {
 	sum256ChunkIntoGeneric(out, b)
 }
 
 func sum256ChunkCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
 	sum256ChunkCVIntoGeneric(out, cv, b, flags)
+}
+
+func sum256ChunkKeyBytesInto(out *[32]byte, key *[32]byte, b []byte, flags uint32) {
+	var cv [8]uint32
+	loadKeyBytes4Way(&cv, key)
+	sum256ChunkCVIntoGeneric(out, &cv, b, flags)
 }
 
 func compressCVBlock(cv *[8]uint32, b []byte, flags uint32) [8]uint32 {

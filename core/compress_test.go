@@ -307,6 +307,7 @@ func TestDirectCVPrimitives(t *testing.T) {
 	chunkLens := []int{0, 1, 31, 32, 63, 64, 65, 96, 128, 192, 256, 512, 1000, 1023, 1024}
 
 	for ki, key := range keys {
+		keyBytes := CVToBytes(key)
 		for _, flags := range flagsList {
 			for _, n := range blockLens {
 				refNode := Node{
@@ -326,11 +327,21 @@ func TestDirectCVPrimitives(t *testing.T) {
 				if got32 != want32 {
 					t.Fatalf("Sum256BlockCVInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, got32, want32)
 				}
+				var gotKey32 [32]byte
+				Sum256BlockKeyBytesInto(&gotKey32, &keyBytes, buf[:n], flags)
+				if gotKey32 != want32 {
+					t.Fatalf("Sum256BlockKeyBytesInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, gotKey32, want32)
+				}
 
 				var got64 [64]byte
 				Sum512BlockCVInto(&got64, &key, buf[:n], flags)
 				if got64 != want64 {
 					t.Fatalf("Sum512BlockCVInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, got64, want64)
+				}
+				var gotKey64 [64]byte
+				Sum512BlockKeyBytesInto(&gotKey64, &keyBytes, buf[:n], flags)
+				if gotKey64 != want64 {
+					t.Fatalf("Sum512BlockKeyBytesInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, gotKey64, want64)
 				}
 
 				for _, exactFlags := range []uint32{
@@ -361,6 +372,11 @@ func TestDirectCVPrimitives(t *testing.T) {
 				Sum256ChunkCVInto(&got32, &key, buf[:n], flags)
 				if got32 != want32 {
 					t.Fatalf("Sum256ChunkCVInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, got32, want32)
+				}
+				var gotKey32 [32]byte
+				Sum256ChunkKeyBytesInto(&gotKey32, &keyBytes, buf[:n], flags)
+				if gotKey32 != want32 {
+					t.Fatalf("Sum256ChunkKeyBytesInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, gotKey32, want32)
 				}
 			}
 		}
