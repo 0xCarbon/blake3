@@ -47,3 +47,33 @@ func ExampleEncodeAppend() {
 	// valid: true
 	// match: true
 }
+
+func ExampleExtractSliceAt() {
+	data := bytes.Repeat([]byte("random-access range proofs!"), 2048)
+	outboard, root := bao.EncodeBuf(data, 0, true)
+	dataLen := uint64(len(data))
+
+	const off, length = 20000, 4096
+
+	// 1. Extract a self-contained Bao slice proof directly via io.ReaderAt in O(log N) I/O.
+	var sliceBuf bytes.Buffer
+	if err := bao.ExtractSliceAt(&sliceBuf, bytes.NewReader(data), bytes.NewReader(outboard), dataLen, 0, off, length); err != nil {
+		panic(err)
+	}
+	verified, ok := bao.VerifySlice(sliceBuf.Bytes(), 0, off, length, root)
+	fmt.Println("slice valid:", ok && bytes.Equal(verified, data[off:off+length]))
+
+	// 2. Or plan exact outboard/data byte ranges (e.g. for S3 GetObject Range)
+	//    and verify aligned chunks directly with VerifyChunkWithProof.
+	obRanges := bao.SliceOutboardRanges(dataLen, 0, off, length)
+	dataRange := bao.SliceDataRange(dataLen, 0, off, length)
+	var fetchedOb []byte
+	for _, rg := range obRanges {
+		fetchedOb = append(fetchedOb, outboard[rg.Offset:rg.Offset+rg.Length]...)
+	}
+	chunks := data[dataRange.Offset : dataRange.Offset+dataRange.Length]
+	fmt.Println("proof valid:", bao.VerifyChunkWithProof(chunks, fetchedOb[8:], dataLen, 0, dataRange.Offset, root))
+	// Output:
+	// slice valid: true
+	// proof valid: true
+}

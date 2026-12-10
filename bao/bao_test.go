@@ -256,15 +256,9 @@ func (noSeek) Seek(int64, int) (int64, error) { return 0, errors.New("illegal se
 
 // sliceGroups returns the chunk groups of data that ExtractSlice needs from an
 // outboard encoding.
-func sliceGroups(data []byte, groupSize, off, length uint64) []byte {
-	var groups []byte
-	for pos := uint64(0); pos < uint64(len(data)); pos += groupSize {
-		end := min(pos+groupSize, uint64(len(data)))
-		if pos < off+length && off < end {
-			groups = append(groups, data[pos:end]...)
-		}
-	}
-	return groups
+func sliceGroups(data []byte, group int, off, length uint64) []byte {
+	rg := bao.SliceDataRange(uint64(len(data)), group, off, length)
+	return data[rg.Offset : rg.Offset+rg.Length]
 }
 
 func TestExtractSliceSeek(t *testing.T) {
@@ -294,7 +288,7 @@ func TestExtractSliceSeek(t *testing.T) {
 				if off > size || length > size-off {
 					continue
 				}
-				groups := sliceGroups(data, groupSize, off, length)
+				groups := sliceGroups(data, group, off, length)
 				for _, enc := range []struct {
 					name           string
 					data, outboard []byte
@@ -472,19 +466,31 @@ func BenchmarkVerifyBuf(b *testing.B) {
 
 func BenchmarkDecode(b *testing.B) {
 	for _, group := range []int{0, 4} {
-		for _, size := range []int{65536, 1048576} {
-			data := make([]byte, size)
-			enc, root := bao.EncodeBuf(data, group, false)
-			b.Run(fmt.Sprintf("group=%d/%d", group, size), func(b *testing.B) {
-				b.ReportAllocs()
-				b.SetBytes(int64(size))
-				for range b.N {
-					ok, err := bao.Decode(io.Discard, bytes.NewReader(enc), nil, group, root)
-					if err != nil || !ok {
-						b.Fatalf("decode failed: ok=%v err=%v", ok, err)
+		for _, outboard := range []bool{false, true} {
+			mode := "combined"
+			if outboard {
+				mode = "outboard"
+			}
+			for _, size := range []int{65536, 1048576} {
+				data := make([]byte, size)
+				enc, root := bao.EncodeBuf(data, group, outboard)
+				b.Run(fmt.Sprintf("group=%d/%s/%d", group, mode, size), func(b *testing.B) {
+					b.ReportAllocs()
+					b.SetBytes(int64(size))
+					for range b.N {
+						var ok bool
+						var err error
+						if outboard {
+							ok, err = bao.Decode(io.Discard, bytes.NewReader(data), bytes.NewReader(enc), group, root)
+						} else {
+							ok, err = bao.Decode(io.Discard, bytes.NewReader(enc), nil, group, root)
+						}
+						if err != nil || !ok {
+							b.Fatalf("decode failed: ok=%v err=%v", ok, err)
+						}
 					}
-				}
-			})
+				})
+			}
 		}
 	}
 }
@@ -515,7 +521,7 @@ func BenchmarkVerifyChunk(b *testing.B) {
 	data := make([]byte, 1<<20)
 	outboard, root := bao.EncodeBuf(data, 0, true)
 	off := uint64(len(data) / 2)
-	for _, length := range []int{1024, 16384} {
+	for _, length := range []int{1024, 2048, 4096, 16384} {
 		chunks := data[off : off+uint64(length)]
 		b.Run(strconv.Itoa(length), func(b *testing.B) {
 			b.ReportAllocs()
@@ -1039,7 +1045,7 @@ func BenchmarkEncodeAppend(b *testing.B) {
 func BenchmarkVerifySliceAppend(b *testing.B) {
 	data := make([]byte, 1<<20)
 	enc, root := bao.EncodeBuf(data, 0, false)
-	for _, size := range []int{1024, 65536} {
+	for _, size := range []int{1024, 2048, 4096, 65536} {
 		var sb bytes.Buffer
 		if err := bao.ExtractSlice(&sb, bytes.NewReader(enc), nil, 0, 65536, uint64(size)); err != nil {
 			b.Fatal(err)
@@ -1053,6 +1059,601 @@ func BenchmarkVerifySliceAppend(b *testing.B) {
 				dst, ok = bao.VerifySliceAppend(dst[:0], slice, 0, 65536, uint64(size), root)
 				if !ok {
 					b.Fatal("VerifySliceAppend failed")
+				}
+			}
+		})
+	}
+}
+
+// countingReaderAt counts ReadAt calls and total bytes read.
+type countingReaderAt struct {
+	r     io.ReaderAt
+	calls int
+	bytes int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.calls++
+	c.bytes += int64(n)
+	return n, err
+}
+
+func fetchProofParents(outboard []byte, ranges []bao.ByteRange) []byte {
+	var fetched []byte
+	for _, rg := range ranges {
+		fetched = append(fetched, outboard[rg.Offset:rg.Offset+rg.Length]...)
+	}
+	return fetched[8:]
+}
+
+func TestExtractSliceAtParityAndProofs(t *testing.T) {
+	r := rand.New(rand.NewSource(7))
+	// 2 MiB + 19 bytes covers multi-MB, non-power-of-2, and group=0..8.
+	full := make([]byte, 2<<20+19)
+	r.Read(full)
+
+	sizes := []uint64{
+		0, 1, 1023, 1024, 1025,
+		2047, 2048, 2049,
+		4095, 4096, 4097,
+		8191, 8192, 8193,
+		16383, 16384, 16385,
+		32767, 32768, 32769,
+		65535, 65536, 65537,
+		uint64(len(full)),
+	}
+
+	for group := range 9 {
+		groupSize := uint64(1024) << uint(group)
+		for _, size := range sizes {
+			// For large groups on multi-MB test a subset of small sizes to keep runtime crisp.
+			if group >= 5 && size > 65537 && size < uint64(len(full)) {
+				continue
+			}
+			data := full[:size]
+			combined, root := bao.EncodeBuf(data, group, false)
+			outboard, rootOb := bao.EncodeBuf(data, group, true)
+			if root != rootOb {
+				t.Fatalf("group=%d size=%d: root mismatch", group, size)
+			}
+
+			offsets := []uint64{0, 1, groupSize - 1, groupSize, groupSize + 1, size / 2, size - 1, size}
+			for _, off := range offsets {
+				if off > size {
+					continue
+				}
+				lengths := []uint64{0, 1, 1024, 2048, 4096, groupSize, 2*groupSize + 3, size - off}
+				for _, length := range lengths {
+					if length > size-off {
+						continue
+					}
+
+					// Validate SliceOutboardRanges invariants.
+					ranges := bao.SliceOutboardRanges(size, group, off, length)
+					if len(ranges) == 0 || ranges[0].Offset != 0 || ranges[0].Length < 8 {
+						t.Fatalf("group=%d size=%d [%d,+%d): bad ranges[0]=%v", group, size, off, length, ranges)
+					}
+					for i := 1; i < len(ranges); i++ {
+						prevEnd := ranges[i-1].Offset + ranges[i-1].Length
+						if prevEnd >= ranges[i].Offset {
+							t.Fatalf("group=%d size=%d [%d,+%d): ranges not strictly sorted/coalesced: %v", group, size, off, length, ranges)
+						}
+					}
+
+					// Reference slice from ExtractSlice (combined).
+					var wantBuf bytes.Buffer
+					if err := bao.ExtractSlice(&wantBuf, bytes.NewReader(combined), nil, group, off, length); err != nil {
+						t.Fatalf("ExtractSlice combined group=%d size=%d [%d,+%d): %v", group, size, off, length, err)
+					}
+					want := wantBuf.Bytes()
+
+					// Reference slice from ExtractSlice (outboard).
+					dr := bao.SliceDataRange(size, group, off, length)
+					var wantObBuf bytes.Buffer
+					if err := bao.ExtractSlice(&wantObBuf, bytes.NewReader(data[dr.Offset:dr.Offset+dr.Length]), bytes.NewReader(outboard), group, off, length); err != nil {
+						t.Fatalf("ExtractSlice outboard group=%d size=%d [%d,+%d): %v", group, size, off, length, err)
+					}
+					if !bytes.Equal(wantObBuf.Bytes(), want) {
+						t.Fatalf("ExtractSlice combined vs outboard mismatch group=%d size=%d [%d,+%d)", group, size, off, length)
+					}
+
+					// ExtractSliceAt combined must match byte-for-byte.
+					var gotComb bytes.Buffer
+					if err := bao.ExtractSliceAt(&gotComb, bytes.NewReader(combined), nil, size, group, off, length); err != nil {
+						t.Fatalf("ExtractSliceAt combined group=%d size=%d [%d,+%d): %v", group, size, off, length, err)
+					}
+					if !bytes.Equal(gotComb.Bytes(), want) {
+						t.Fatalf("ExtractSliceAt combined mismatch group=%d size=%d [%d,+%d): got %d B want %d B", group, size, off, length, gotComb.Len(), len(want))
+					}
+
+					// ExtractSliceAt outboard must match byte-for-byte.
+					var gotOb bytes.Buffer
+					if err := bao.ExtractSliceAt(&gotOb, bytes.NewReader(data), bytes.NewReader(outboard), size, group, off, length); err != nil {
+						t.Fatalf("ExtractSliceAt outboard group=%d size=%d [%d,+%d): %v", group, size, off, length, err)
+					}
+					if !bytes.Equal(gotOb.Bytes(), want) {
+						t.Fatalf("ExtractSliceAt outboard mismatch group=%d size=%d [%d,+%d): got %d B want %d B", group, size, off, length, gotOb.Len(), len(want))
+					}
+
+					// VerifySlice, VerifySliceAppend, and DecodeSlice must all accept and match.
+					got, ok := bao.VerifySlice(want, group, off, length, root)
+					if !ok || !bytes.Equal(got, data[off:off+length]) {
+						t.Fatalf("VerifySlice failed group=%d size=%d [%d,+%d): ok=%v len=%d", group, size, off, length, ok, len(got))
+					}
+					var decBuf bytes.Buffer
+					if okD, err := bao.DecodeSlice(&decBuf, bytes.NewReader(want), group, off, length, root); err != nil || !okD || !bytes.Equal(decBuf.Bytes(), data[off:off+length]) {
+						t.Fatalf("DecodeSlice failed group=%d size=%d [%d,+%d): ok=%v err=%v", group, size, off, length, okD, err)
+					}
+
+					// VerifyChunkWithProof over SliceOutboardRanges + SliceDataRange.
+					proofParents := fetchProofParents(outboard, ranges)
+					chunks := data[dr.Offset : dr.Offset+dr.Length]
+					if !bao.VerifyChunkWithProof(chunks, proofParents, size, group, dr.Offset, root) {
+						t.Fatalf("VerifyChunkWithProof failed group=%d size=%d [%d,+%d) dr=%+v", group, size, off, length, dr)
+					}
+					if !bao.VerifyChunk(chunks, outboard, group, dr.Offset, root) {
+						t.Fatalf("VerifyChunk failed group=%d size=%d [%d,+%d) dr=%+v", group, size, off, length, dr)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestExtractSliceAtLogNIO64MiB(t *testing.T) {
+	// 64 MiB object: verify a 4 KiB slice near the end reads < 4 KiB from
+	// outboard with 1 ReadAt per coalesced range (not 64 MiB / 4 MiB).
+	const size = 64 << 20
+	data := make([]byte, size)
+	// Fill non-zero deterministic pattern without spending long in XOF.
+	for i := 0; i < len(data); i += 1024 {
+		binary.LittleEndian.PutUint64(data[i:], uint64(i))
+	}
+	outboard, root := bao.EncodeBuf(data, 0, true)
+
+	const off = size - 8*1024 // near end of 64 MiB object
+	const length = 4096
+
+	ranges := bao.SliceOutboardRanges(size, 0, off, length)
+	dr := bao.SliceDataRange(size, 0, off, length)
+	if dr.Offset != off || dr.Length != length {
+		t.Fatalf("unexpected SliceDataRange: %+v", dr)
+	}
+
+	var plannedBytes uint64
+	for _, rg := range ranges {
+		plannedBytes += rg.Length
+	}
+	if plannedBytes >= 4096 {
+		t.Fatalf("planned outboard bytes = %d, want < 4096 for 4 KiB slice in 64 MiB object", plannedBytes)
+	}
+
+	cData := &countingReaderAt{r: bytes.NewReader(data)}
+	cOb := &countingReaderAt{r: bytes.NewReader(outboard)}
+	var sliceBuf bytes.Buffer
+	if err := bao.ExtractSliceAt(&sliceBuf, cData, cOb, size, 0, off, length); err != nil {
+		t.Fatalf("ExtractSliceAt(64MiB): %v", err)
+	}
+
+	if cOb.bytes != int64(plannedBytes) {
+		t.Fatalf("outboard bytes read = %d, want exact planned %d", cOb.bytes, plannedBytes)
+	}
+	if cOb.bytes >= 4096 {
+		t.Fatalf("outboard bytes read = %d, want < 4096", cOb.bytes)
+	}
+	if cOb.calls != len(ranges) {
+		t.Fatalf("outboard ReadAt calls = %d, want 1 per coalesced range (%d)", cOb.calls, len(ranges))
+	}
+	if cData.bytes != length || cData.calls != 1 {
+		t.Fatalf("data reads = %d bytes in %d calls, want %d bytes in 1 call", cData.bytes, cData.calls, length)
+	}
+
+	// Verify the extracted slice and sparse VerifyChunkWithProof.
+	got, ok := bao.VerifySlice(sliceBuf.Bytes(), 0, off, length, root)
+	if !ok || !bytes.Equal(got, data[off:off+length]) {
+		t.Fatalf("VerifySlice(64MiB) failed: ok=%v", ok)
+	}
+	proofParents := fetchProofParents(outboard, ranges)
+	if !bao.VerifyChunkWithProof(data[off:off+length], proofParents, size, 0, off, root) {
+		t.Fatal("VerifyChunkWithProof(64MiB) failed")
+	}
+}
+
+func TestSecurityHardening(t *testing.T) {
+	// 1. Wrong root MUST be rejected on empty file (dataLen == 0) and
+	//    zero-length slices (dataLen > 0, length == 0) at start, mid, and EOF.
+	emptyComb, emptyRoot := bao.EncodeBuf(nil, 0, false)
+	emptyOb, _ := bao.EncodeBuf(nil, 0, true)
+	badEmptyRoot := emptyRoot
+	badEmptyRoot[0] ^= 1
+
+	if bao.VerifyBuf(emptyComb, nil, 0, badEmptyRoot) {
+		t.Fatal("VerifyBuf accepted wrong root on empty combined")
+	}
+	if bao.VerifyBuf(nil, emptyOb, 0, badEmptyRoot) {
+		t.Fatal("VerifyBuf accepted wrong root on empty outboard")
+	}
+	if _, ok := bao.VerifySlice(emptyComb, 0, 0, 0, badEmptyRoot); ok {
+		t.Fatal("VerifySlice accepted wrong root on empty file")
+	}
+	if _, ok := bao.VerifySliceAppend(nil, emptyComb, 0, 0, 0, badEmptyRoot); ok {
+		t.Fatal("VerifySliceAppend accepted wrong root on empty file")
+	}
+	if ok, err := bao.DecodeSlice(io.Discard, bytes.NewReader(emptyComb), 0, 0, 0, badEmptyRoot); ok || err != nil {
+		t.Fatalf("DecodeSlice on empty wrong root: ok=%v err=%v", ok, err)
+	}
+	if bao.VerifyChunk(nil, emptyOb, 0, 0, badEmptyRoot) {
+		t.Fatal("VerifyChunk accepted wrong root on empty file")
+	}
+	if !bao.VerifyChunk(nil, emptyOb, 0, 0, emptyRoot) {
+		t.Fatal("VerifyChunk rejected valid empty file")
+	}
+	if bao.VerifyChunkWithProof(nil, nil, 0, 0, 0, badEmptyRoot) {
+		t.Fatal("VerifyChunkWithProof accepted wrong root on empty file")
+	}
+	if !bao.VerifyChunkWithProof(nil, nil, 0, 0, 0, emptyRoot) {
+		t.Fatal("VerifyChunkWithProof rejected valid empty file")
+	}
+
+	// Non-empty file, length == 0 slices at start, middle, and EOF.
+	data := make([]byte, 8192+123)
+	blake3.New(0, nil).XOF().Read(data)
+	comb, root := bao.EncodeBuf(data, 0, false)
+	ob, _ := bao.EncodeBuf(data, 0, true)
+	badRoot := root
+	badRoot[31] ^= 0x80
+
+	for _, off := range []uint64{0, 17, 4096, uint64(len(data)) - 1, uint64(len(data))} {
+		var sb bytes.Buffer
+		if err := bao.ExtractSliceAt(&sb, bytes.NewReader(data), bytes.NewReader(ob), uint64(len(data)), 0, off, 0); err != nil {
+			t.Fatalf("ExtractSliceAt(off=%d, len=0): %v", off, err)
+		}
+		slice := sb.Bytes()
+		// Must succeed with correct root and emit 0 bytes.
+		if got, ok := bao.VerifySlice(slice, 0, off, 0, root); !ok || len(got) != 0 {
+			t.Fatalf("VerifySlice(off=%d, len=0) valid failed: ok=%v len=%d", off, ok, len(got))
+		}
+		// Must REJECT wrong root!
+		if _, ok := bao.VerifySlice(slice, 0, off, 0, badRoot); ok {
+			t.Fatalf("VerifySlice(off=%d, len=0) accepted wrong root", off)
+		}
+		if _, ok := bao.VerifySliceAppend(nil, slice, 0, off, 0, badRoot); ok {
+			t.Fatalf("VerifySliceAppend(off=%d, len=0) accepted wrong root", off)
+		}
+		if ok, err := bao.DecodeSlice(io.Discard, bytes.NewReader(slice), 0, off, 0, badRoot); ok || err != nil {
+			t.Fatalf("DecodeSlice(off=%d, len=0) wrong root: ok=%v err=%v", off, ok, err)
+		}
+		// Also reject bare 8-byte header with length == 0 for non-empty file!
+		if _, ok := bao.VerifySlice(comb[:8], 0, off, 0, root); ok {
+			t.Fatalf("VerifySlice(off=%d, len=0) accepted bare 8-byte header", off)
+		}
+		if ok, _ := bao.DecodeSlice(io.Discard, bytes.NewReader(comb[:8]), 0, off, 0, root); ok {
+			t.Fatalf("DecodeSlice(off=%d, len=0) accepted bare 8-byte header", off)
+		}
+		// VerifyChunk / VerifyChunkWithProof must reject empty chunks for non-empty file.
+		if bao.VerifyChunk(nil, ob, 0, off, badRoot) || bao.VerifyChunk(nil, ob, 0, off, root) {
+			t.Fatalf("VerifyChunk(off=%d) accepted empty chunks on non-empty file", off)
+		}
+		if bao.VerifyChunkWithProof(nil, nil, uint64(len(data)), 0, off, badRoot) || bao.VerifyChunkWithProof(nil, nil, uint64(len(data)), 0, off, root) {
+			t.Fatalf("VerifyChunkWithProof(off=%d) accepted empty chunks on non-empty file", off)
+		}
+	}
+
+	// 2. Adversarial uint64-wrapping 8-byte headers (must reject cleanly without panic/OOM).
+	// Specifically include the combined wraparound header where (groups-1)*64 + dataLen wraps mod 2^64.
+	const combinedWrapGroups = uint64(16954728193669498) // ~2^64 / 1088
+	const combinedWrapLen = combinedWrapGroups * 1024
+	adversarialLens := []uint64{
+		math.MaxUint64,
+		math.MaxUint64 - 1,
+		math.MaxUint64 - 63,
+		math.MaxUint64 - 1022,
+		math.MaxUint64 - 1023,
+		1 << 63,
+		(1 << 63) + 1024,
+		combinedWrapLen,
+		combinedWrapLen + 64,
+		combinedWrapLen - 1024,
+	}
+	for _, advLen := range adversarialLens {
+		var hdr [8]byte
+		binary.LittleEndian.PutUint64(hdr[:], advLen)
+		if bao.VerifyBuf(hdr[:], nil, 0, root) {
+			t.Fatalf("VerifyBuf combined accepted adversarial len %d", advLen)
+		}
+		if bao.VerifyBuf(nil, hdr[:], 0, root) {
+			t.Fatalf("VerifyBuf outboard accepted adversarial len %d", advLen)
+		}
+		if bao.VerifyChunk(data[:1024], hdr[:], 0, 0, root) {
+			t.Fatalf("VerifyChunk accepted adversarial len %d", advLen)
+		}
+		if _, ok := bao.VerifySlice(hdr[:], 0, 0, 0, root); ok {
+			t.Fatalf("VerifySlice accepted adversarial len %d", advLen)
+		}
+		if _, ok := bao.VerifySliceAppend(nil, hdr[:], 0, 0, 1024, root); ok {
+			t.Fatalf("VerifySliceAppend accepted adversarial len %d", advLen)
+		}
+		if ok, _ := bao.DecodeSlice(io.Discard, bytes.NewReader(hdr[:]), 0, 0, 0, root); ok {
+			t.Fatalf("DecodeSlice accepted adversarial len %d", advLen)
+		}
+		if err := bao.ExtractSlice(io.Discard, bytes.NewReader(hdr[:]), nil, 0, 0, 0); err == nil {
+			t.Fatalf("ExtractSlice accepted adversarial len %d", advLen)
+		}
+		if err := bao.ExtractSliceAt(io.Discard, bytes.NewReader(hdr[:]), nil, advLen, 0, 0, 0); err == nil {
+			t.Fatalf("ExtractSliceAt accepted adversarial len %d", advLen)
+		}
+	}
+
+	// 3. Group alignment enforcement in VerifyChunk & VerifyChunkWithProof.
+	ranges0 := bao.SliceOutboardRanges(uint64(len(data)), 0, 0, 1024)
+	proof0 := fetchProofParents(ob, ranges0)
+	// Unaligned offset (512).
+	if bao.VerifyChunk(data[512:1536], ob, 0, 512, root) {
+		t.Fatal("VerifyChunk accepted unaligned offset")
+	}
+	if bao.VerifyChunkWithProof(data[512:1536], proof0, uint64(len(data)), 0, 512, root) {
+		t.Fatal("VerifyChunkWithProof accepted unaligned offset")
+	}
+	// Partial chunk length (500 bytes, not at EOF).
+	if bao.VerifyChunk(data[:500], ob, 0, 0, root) {
+		t.Fatal("VerifyChunk accepted partial non-EOF chunk")
+	}
+	if bao.VerifyChunkWithProof(data[:500], proof0, uint64(len(data)), 0, 0, root) {
+		t.Fatal("VerifyChunkWithProof accepted partial non-EOF chunk")
+	}
+	// Trailing garbage in proofParents.
+	if bao.VerifyChunkWithProof(data[:1024], append(bytes.Clone(proof0), make([]byte, 64)...), uint64(len(data)), 0, 0, root) {
+		t.Fatal("VerifyChunkWithProof accepted trailing proofParents")
+	}
+	// Wrong header in ExtractSliceAt.
+	if err := bao.ExtractSliceAt(io.Discard, bytes.NewReader(data), bytes.NewReader(ob), uint64(len(data))-1, 0, 0, 1024); err == nil {
+		t.Fatal("ExtractSliceAt accepted mismatched dataLen header")
+	}
+
+	// 4. Invalid group bounds (< 0 or > 53) must never panic.
+	for _, badGroup := range []int{-1, -100, 54, 64, 1000} {
+		if bao.VerifyBuf(comb, nil, badGroup, root) {
+			t.Fatalf("VerifyBuf accepted bad group %d", badGroup)
+		}
+		if _, ok := bao.VerifySlice(comb, badGroup, 0, 10, root); ok {
+			t.Fatalf("VerifySlice accepted bad group %d", badGroup)
+		}
+		if bao.VerifyChunk(data[:1024], ob, badGroup, 0, root) {
+			t.Fatalf("VerifyChunk accepted bad group %d", badGroup)
+		}
+		if bao.VerifyChunkWithProof(data[:1024], proof0, uint64(len(data)), badGroup, 0, root) {
+			t.Fatalf("VerifyChunkWithProof accepted bad group %d", badGroup)
+		}
+		if _, err := bao.Encode(&sliceWriterAt{make([]byte, 16)}, bytes.NewReader(data[:16]), 16, badGroup, true); err == nil {
+			t.Fatalf("Encode accepted bad group %d", badGroup)
+		}
+		if ok, err := bao.Decode(io.Discard, bytes.NewReader(comb), nil, badGroup, root); ok || err == nil {
+			t.Fatalf("Decode accepted bad group %d", badGroup)
+		}
+		if err := bao.ExtractSlice(io.Discard, bytes.NewReader(comb), nil, badGroup, 0, 10); err == nil {
+			t.Fatalf("ExtractSlice accepted bad group %d", badGroup)
+		}
+		if err := bao.ExtractSliceAt(io.Discard, bytes.NewReader(comb), nil, uint64(len(data)), badGroup, 0, 10); err == nil {
+			t.Fatalf("ExtractSliceAt accepted bad group %d", badGroup)
+		}
+		if ok, err := bao.DecodeSlice(io.Discard, bytes.NewReader(comb), badGroup, 0, 10, root); ok || err == nil {
+			t.Fatalf("DecodeSlice accepted bad group %d", badGroup)
+		}
+		if rg := bao.SliceDataRange(uint64(len(data)), badGroup, 0, 10); rg != (bao.ByteRange{}) {
+			t.Fatalf("SliceDataRange accepted bad group %d: %+v", badGroup, rg)
+		}
+		if rgs := bao.SliceOutboardRanges(uint64(len(data)), badGroup, 0, 10); len(rgs) != 0 {
+			t.Fatalf("SliceOutboardRanges accepted bad group %d: %v", badGroup, rgs)
+		}
+	}
+}
+
+func TestOutboardDecodeSubtree16CorruptionAndTruncation(t *testing.T) {
+	// 32 KiB = two 16-chunk group=0 subtrees after 8 B header + 64 B root parent.
+	subData := make([]byte, 32*1024)
+	blake3.New(0, nil).XOF().Read(subData)
+	ob, root := bao.EncodeBuf(subData, 0, true)
+
+	const sub1ObOff = 8 + 64
+	const sub2ObOff = sub1ObOff + 15*64
+
+	// Corrupt chunk 3 in data: chunks 0..2 (3 KiB) must be emitted, then fail.
+	badData3 := bytes.Clone(subData)
+	badData3[3*1024+17] ^= 0x40
+	var out bytes.Buffer
+	ok, err := bao.Decode(&out, bytes.NewReader(badData3), bytes.NewReader(ob), 0, root)
+	if err != nil || ok {
+		t.Fatalf("outboard corrupt chunk 3: got ok=%v err=%v", ok, err)
+	}
+	if out.Len() != 3*1024 || !bytes.Equal(out.Bytes(), subData[:3*1024]) {
+		t.Fatalf("outboard corrupt chunk 3: wrote %d B, want 3072", out.Len())
+	}
+
+	// Corrupt parent (2,3) in outboard (index 4 inside subtree 1): chunks 0..1 (2 KiB) emitted.
+	badParent23 := bytes.Clone(ob)
+	badParent23[sub1ObOff+4*64+5] ^= 0x01
+	out.Reset()
+	ok, err = bao.Decode(&out, bytes.NewReader(subData), bytes.NewReader(badParent23), 0, root)
+	if err != nil || ok {
+		t.Fatalf("outboard corrupt parent (2,3): got ok=%v err=%v", ok, err)
+	}
+	if out.Len() != 2*1024 || !bytes.Equal(out.Bytes(), subData[:2*1024]) {
+		t.Fatalf("outboard corrupt parent (2,3): wrote %d B, want 2048", out.Len())
+	}
+
+	// Outboard truncations in subtree 2 (after 16 KiB emitted).
+	obTruncs := []struct {
+		name    string
+		cutAt   int
+		wantLen int
+		wantErr error
+	}{
+		{"ob_sub2_empty", sub2ObOff, 16 * 1024, io.EOF},
+		{"ob_sub2_mid_p0", sub2ObOff + 31, 16 * 1024, io.ErrUnexpectedEOF},
+		{"ob_sub2_after_p0", sub2ObOff + 64, 16 * 1024, io.EOF},
+		{"ob_sub2_after_4p", sub2ObOff + 4*64, 18 * 1024, io.EOF},
+		{"ob_sub2_mid_p4", sub2ObOff + 4*64 + 10, 18 * 1024, io.ErrUnexpectedEOF},
+	}
+	for _, tc := range obTruncs {
+		out.Reset()
+		ok, err := bao.Decode(&out, bytes.NewReader(subData), bytes.NewReader(ob[:tc.cutAt]), 0, root)
+		if ok || !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: got ok=%v err=%v, want ok=false err=%v", tc.name, ok, err, tc.wantErr)
+		}
+		if out.Len() != tc.wantLen || !bytes.Equal(out.Bytes(), subData[:tc.wantLen]) {
+			t.Fatalf("%s: wrote %d B, want %d", tc.name, out.Len(), tc.wantLen)
+		}
+	}
+
+	// Data truncations in subtree 2 with full outboard.
+	dataTruncs := []struct {
+		name    string
+		cutAt   int
+		wantLen int
+		wantErr error
+	}{
+		{"data_sub2_empty", 16 * 1024, 16 * 1024, io.EOF},
+		{"data_sub2_mid_c0", 16*1024 + 500, 16 * 1024, io.ErrUnexpectedEOF},
+		{"data_sub2_after_c0", 17 * 1024, 17 * 1024, io.EOF},
+		{"data_sub2_mid_c1", 17*1024 + 10, 17 * 1024, io.ErrUnexpectedEOF},
+	}
+	for _, tc := range dataTruncs {
+		out.Reset()
+		ok, err := bao.Decode(&out, bytes.NewReader(subData[:tc.cutAt]), bytes.NewReader(ob), 0, root)
+		if ok || !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: got ok=%v err=%v, want ok=false err=%v", tc.name, ok, err, tc.wantErr)
+		}
+		if out.Len() != tc.wantLen || !bytes.Equal(out.Bytes(), subData[:tc.wantLen]) {
+			t.Fatalf("%s: wrote %d B, want %d", tc.name, out.Len(), tc.wantLen)
+		}
+	}
+}
+
+func TestZeroAllocSliceAtAndVerifyChunk(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		return
+	}
+	data := make([]byte, 1<<20)
+	blake3.New(0, nil).XOF().Read(data)
+	outboard, root := bao.EncodeBuf(data, 0, true)
+	combined, _ := bao.EncodeBuf(data, 0, false)
+
+	const off = 512 * 1024
+	const length = 4096
+
+	var rangeBuf [128]bao.ByteRange
+	if n := testing.AllocsPerRun(50, func() {
+		_ = bao.SliceOutboardRangesAppend(rangeBuf[:0], uint64(len(data)), 0, off, length)
+	}); n != 0 {
+		t.Fatalf("SliceOutboardRangesAppend: got %v allocs/op, want 0", n)
+	}
+
+	ranges := bao.SliceOutboardRangesAppend(rangeBuf[:0], uint64(len(data)), 0, off, length)
+	proofParents := fetchProofParents(outboard, ranges)
+	chunks := data[off : off+length]
+
+	if n := testing.AllocsPerRun(50, func() {
+		if !bao.VerifyChunk(chunks, outboard, 0, off, root) {
+			t.Fatal("VerifyChunk failed")
+		}
+	}); n != 0 {
+		t.Fatalf("VerifyChunk(4KiB): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		if !bao.VerifyChunkWithProof(chunks, proofParents, uint64(len(data)), 0, off, root) {
+			t.Fatal("VerifyChunkWithProof failed")
+		}
+	}); n != 0 {
+		t.Fatalf("VerifyChunkWithProof(4KiB): got %v allocs/op, want 0", n)
+	}
+
+	dataR := bytes.NewReader(data)
+	obR := bytes.NewReader(outboard)
+	combR := bytes.NewReader(combined)
+	if n := testing.AllocsPerRun(50, func() {
+		if err := bao.ExtractSliceAt(io.Discard, dataR, obR, uint64(len(data)), 0, off, length); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("ExtractSliceAt(outboard, 4KiB): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		if err := bao.ExtractSliceAt(io.Discard, combR, nil, uint64(len(data)), 0, off, length); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("ExtractSliceAt(combined, 4KiB): got %v allocs/op, want 0", n)
+	}
+}
+
+func BenchmarkExtractSliceAt(b *testing.B) {
+	data := make([]byte, 16<<20)
+	off := uint64(len(data) / 2)
+	const length = 4096
+	combined, _ := bao.EncodeBuf(data, 0, false)
+	outboard, _ := bao.EncodeBuf(data, 0, true)
+
+	file := func(b *testing.B, enc []byte) *os.File {
+		f, err := os.CreateTemp(b.TempDir(), "bao")
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { f.Close() })
+		if _, err := f.Write(enc); err != nil {
+			b.Fatal(err)
+		}
+		return f
+	}
+
+	b.Run("outboard/bytes/4KiB", func(b *testing.B) {
+		dataR := bytes.NewReader(data)
+		obR := bytes.NewReader(outboard)
+		b.ReportAllocs()
+		b.SetBytes(length)
+		for b.Loop() {
+			if err := bao.ExtractSliceAt(io.Discard, dataR, obR, uint64(len(data)), 0, off, length); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("outboard/file/4KiB", func(b *testing.B) {
+		df := file(b, data)
+		obf := file(b, outboard)
+		b.ReportAllocs()
+		b.SetBytes(length)
+		for b.Loop() {
+			if err := bao.ExtractSliceAt(io.Discard, df, obf, uint64(len(data)), 0, off, length); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("combined/file/4KiB", func(b *testing.B) {
+		cf := file(b, combined)
+		b.ReportAllocs()
+		b.SetBytes(length)
+		for b.Loop() {
+			if err := bao.ExtractSliceAt(io.Discard, cf, nil, uint64(len(data)), 0, off, length); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkVerifyChunkWithProof(b *testing.B) {
+	data := make([]byte, 1<<20)
+	outboard, root := bao.EncodeBuf(data, 0, true)
+	off := uint64(len(data) / 2)
+	for _, length := range []int{1024, 2048, 4096, 16384, 65536} {
+		ranges := bao.SliceOutboardRanges(uint64(len(data)), 0, off, uint64(length))
+		proofParents := fetchProofParents(outboard, ranges)
+		chunks := data[off : off+uint64(length)]
+		b.Run(strconv.Itoa(length), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(length))
+			for b.Loop() {
+				if !bao.VerifyChunkWithProof(chunks, proofParents, uint64(len(data)), 0, off, root) {
+					b.Fatal("VerifyChunkWithProof failed")
 				}
 			}
 		})
