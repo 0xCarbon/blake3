@@ -71,6 +71,7 @@ type TreeStack struct {
 	Key     [8]uint32
 	Counter uint64 // number of chunks hashed; also serves as a bit vector of occupied stack slots
 	Flags   uint32
+	_       [5]uint32 // aligns Stack to byte offset 64 (one cache line per pair of 32-byte CVs)
 	Stack   [54][8]uint32
 }
 
@@ -131,9 +132,9 @@ func (s *TreeStack) Finalize(n Node) Node {
 	return n
 }
 
-// FinalizeCV merges cv, the chaining value of the final non-root subtree, with
-// the non-empty stack and sets FlagRoot. Caller must ensure s.Counter > 0.
-func (s *TreeStack) FinalizeCV(cv [8]uint32) Node {
+// mergeFinalCV merges cv, the chaining value of the final non-root subtree,
+// with the non-empty stack without setting FlagRoot. Caller must ensure s.Counter > 0.
+func (s *TreeStack) mergeFinalCV(cv [8]uint32) Node {
 	var n Node
 	haveNode := false
 	for i := bits.TrailingZeros64(s.Counter); i < bits.Len64(s.Counter); i++ {
@@ -145,18 +146,27 @@ func (s *TreeStack) FinalizeCV(cv [8]uint32) Node {
 			haveNode = true
 		}
 	}
+	return n
+}
+
+// FinalizeCV merges cv, the chaining value of the final non-root subtree, with
+// the non-empty stack and sets FlagRoot. Caller must ensure s.Counter > 0.
+func (s *TreeStack) FinalizeCV(cv [8]uint32) Node {
+	n := s.mergeFinalCV(cv)
 	n.Flags |= FlagRoot
 	return n
 }
 
-// cvsPool avoids heap allocations when compressing up to 64 full buffers in parallel.
-var cvsPool = sync.Pool{
-	New: func() any { return new([64][8]uint32) },
+// PaddedCV wraps an 8-word chaining value padded to a 64-byte cache line
+// to prevent false sharing between parallel worker goroutines.
+type PaddedCV struct {
+	CV [8]uint32
+	_  [8]uint32
 }
 
-// resolveWorkers returns the effective concurrency limit for maxThreads
+// ResolveWorkers returns the effective concurrency limit for maxThreads
 // (<= 0 defaults to runtime.GOMAXPROCS(0); values above GOMAXPROCS are clamped).
-func resolveWorkers(maxThreads int) int {
+func ResolveWorkers(maxThreads int) int {
 	procs := runtime.GOMAXPROCS(0)
 	if maxThreads <= 0 || maxThreads > procs {
 		return procs
@@ -164,39 +174,294 @@ func resolveWorkers(maxThreads int) int {
 	return maxThreads
 }
 
-// pushBuffersSerial compresses len(p)/bufsize full buffers serially on the
-// stack with zero heap allocations and pushes them onto s.
+// minBufsPerWorker is the fewest 16 KiB buffers worth assigning to a parallel
+// worker (64 KiB = 4 buffers per worker matches physical core counts on 1 MiB
+// inputs and avoids goroutine overhead on <= 64 KiB inputs).
+const (
+	minBufsPerWorker     = 4
+	maxEigentreeSubtrees = 128
+)
+
+type eigentreePlan struct {
+	bufOff int
+	bufs   int
+	parts  int
+	height uint8
+}
+
+type eigentreeTask struct {
+	bufOff int
+	bufs   int
+}
+
+type taskRange struct {
+	start uint8
+	end   uint8
+}
+
+type parallelWork struct {
+	slots     [maxEigentreeSubtrees]PaddedCV
+	tasks     [maxEigentreeSubtrees]eigentreeTask
+	ranges    [maxEigentreeSubtrees]taskRange
+	next      atomic.Uint64
+	_         [7]uint64 // isolate next on its own 64-byte cache line
+	wg        sync.WaitGroup
+	buf       []byte
+	key       [8]uint32
+	counter   uint64
+	flags     uint32
+	numGroups int
+}
+
+var parallelWorkPool = sync.Pool{
+	New: func() any { return new(parallelWork) },
+}
+
+func (pw *parallelWork) runTask(idx int) {
+	const bufsize = MaxSIMD * ChunkSize
+	t := pw.tasks[idx]
+	off := t.bufOff * bufsize
+	sub := pw.buf[off : off+t.bufs*bufsize]
+	ctr := pw.counter + uint64(t.bufOff)*MaxSIMD
+	if t.bufs == 1 {
+		pw.slots[idx].CV = ChainingValue(compressBufferFull((*[bufsize]byte)(sub), &pw.key, ctr, pw.flags))
+		return
+	}
+	pw.slots[idx].CV = ChainingValue(compressEigentreeSerial(sub, t.bufs, &pw.key, ctr, pw.flags))
+}
+
+func (pw *parallelWork) runRange(g int) {
+	r := pw.ranges[g]
+	for idx := int(r.start); idx < int(r.end); idx++ {
+		pw.runTask(idx)
+	}
+}
+
+func (pw *parallelWork) staticRangeWorker(g int) {
+	defer pw.wg.Done()
+	pw.runRange(g)
+}
+
+func (pw *parallelWork) dynamicWorker() {
+	defer pw.wg.Done()
+	pw.dynamicLoop()
+}
+
+func (pw *parallelWork) dynamicLoop() {
+	for {
+		g := int(pw.next.Add(1) - 1)
+		if g >= pw.numGroups {
+			return
+		}
+		pw.runRange(g)
+	}
+}
+
+// pushOrFinalizeBuffersSerial processes numBufs full buffers serially on the
+// stack with zero heap allocations.
 //
 //go:noinline
-func (s *TreeStack) pushBuffersSerial(p []byte, numBufs int) {
+func (s *TreeStack) pushOrFinalizeBuffersSerial(p []byte, numBufs int, chunkCounter uint64, finalize bool) Node {
 	const bufsize = MaxSIMD * ChunkSize
+	if finalize && s.Counter == 0 && numBufs >= 2 && numBufs&(numBufs-1) == 0 {
+		return compressEigentreeSerial(p[:numBufs*bufsize], numBufs, &s.Key, chunkCounter, s.Flags)
+	}
 	var stackCVs [32][8]uint32
 	for off := 0; off < numBufs; {
 		batch := min(numBufs-off, len(stackCVs))
 		cvs := stackCVs[:batch]
-		compressBufferRange(cvs, p[off*bufsize:(off+batch)*bufsize], s.Key, s.Counter, s.Flags)
-		s.PushEigentrees(cvs)
+		compressFullBuffersRange(cvs, p[off*bufsize:(off+batch)*bufsize], &s.Key, chunkCounter+uint64(off)*MaxSIMD, s.Flags)
 		off += batch
+		if finalize && off == numBufs {
+			s.PushEigentrees(cvs[:batch-1])
+			return s.mergeFinalCV(cvs[batch-1])
+		}
+		s.PushEigentrees(cvs)
 	}
+	return Node{}
 }
 
-// finalizeTailBuffersSerial compresses 2..64 full buffers serially on the stack
-// with zero heap allocations, pushes all but the last onto s, and returns the
-// finalized root Node.
+// pushOrFinalizeBuffersParallel partitions numBufs >= 8 full buffers from any
+// MaxSIMD-aligned s.Counter into <= 128 aligned power-of-2 work units, executes
+// one hybrid static/dynamic work-stealing goroutine wave with a single wg.Wait
+// barrier, and folds the resulting CVs left-to-right onto s using vectorized
+// MergeEigentree.
 //
 //go:noinline
-func (s *TreeStack) finalizeTailBuffersSerial(p []byte, numBufs int) Node {
-	const bufsize = MaxSIMD * ChunkSize
-	var stackCVs [64][8]uint32
-	cvs := stackCVs[:numBufs]
-	compressBufferRange(cvs, p[:numBufs*bufsize], s.Key, s.Counter, s.Flags)
-	s.PushEigentrees(cvs[:numBufs-1])
-	return s.FinalizeCV(cvs[numBufs-1])
+func (s *TreeStack) pushOrFinalizeBuffersParallel(p []byte, numBufs int, chunkCounter uint64, procs int, finalize bool) Node {
+	const (
+		bufsize   = MaxSIMD * ChunkSize
+		bufHeight = 4 // log2(MaxSIMD)
+	)
+	var trees [maxEigentreeSubtrees]eigentreePlan
+	numTrees := 0
+	curCounter := s.Counter
+	remChunks := uint64(numBufs) * MaxSIMD
+	bufOff := 0
+	for remChunks > 0 {
+		bite := min(bits.TrailingZeros64(curCounter), bits.Len64(remChunks)-1)
+		treeBufs := 1 << (bite - bufHeight)
+		trees[numTrees] = eigentreePlan{
+			bufOff: bufOff,
+			bufs:   treeBufs,
+			parts:  1,
+			height: uint8(bite),
+		}
+		numTrees++
+		bufOff += treeBufs
+		curCounter += uint64(treeBufs) * MaxSIMD
+		remChunks -= uint64(treeBufs) * MaxSIMD
+	}
+
+	target := min(4*procs, maxEigentreeSubtrees)
+	totalTasks := numTrees
+	for totalTasks < target {
+		best := -1
+		bestTaskBufs := 2*minBufsPerWorker - 1
+		for i := range numTrees {
+			if totalTasks+trees[i].parts > maxEigentreeSubtrees {
+				continue
+			}
+			if tb := trees[i].bufs / trees[i].parts; tb > bestTaskBufs {
+				bestTaskBufs = tb
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		totalTasks += trees[best].parts
+		trees[best].parts *= 2
+	}
+
+	pw := parallelWorkPool.Get().(*parallelWork)
+	tIdx := 0
+	for i := range numTrees {
+		tr := trees[i]
+		step := tr.bufs / tr.parts
+		off := tr.bufOff
+		for range tr.parts {
+			pw.tasks[tIdx] = eigentreeTask{bufOff: off, bufs: step}
+			tIdx++
+			off += step
+		}
+	}
+	numGroups := 0
+	for i := 0; i < totalTasks; {
+		start := i
+		sum := pw.tasks[i].bufs
+		i++
+		for i < totalTasks && sum+pw.tasks[i].bufs <= minBufsPerWorker {
+			sum += pw.tasks[i].bufs
+			i++
+		}
+		pw.ranges[numGroups] = taskRange{start: uint8(start), end: uint8(i)}
+		numGroups++
+	}
+	pw.buf = p[:numBufs*bufsize]
+	pw.key = s.Key
+	pw.counter = chunkCounter
+	pw.flags = s.Flags
+	pw.numGroups = numGroups
+
+	if numGroups <= 1 {
+		pw.runRange(0)
+	} else if numGroups <= procs {
+		pw.wg.Add(numGroups - 1)
+		for g := range numGroups - 1 {
+			go pw.staticRangeWorker(g)
+		}
+		pw.runRange(numGroups - 1)
+		pw.wg.Wait()
+	} else {
+		pw.next.Store(0)
+		pw.wg.Add(procs - 1)
+		for range procs - 1 {
+			go pw.dynamicWorker()
+		}
+		pw.dynamicLoop()
+		pw.wg.Wait()
+	}
+
+	var top [maxEigentreeSubtrees][8]uint32
+	for i := range totalTasks {
+		top[i] = pw.slots[i].CV
+	}
+	pw.buf = nil
+	parallelWorkPool.Put(pw)
+
+	if finalize && numTrees == 1 && s.Counter == 0 {
+		return MergeEigentree(top[:totalTasks], &s.Key, s.Flags)
+	}
+	pos := 0
+	limit := numTrees
+	if finalize {
+		limit = numTrees - 1
+	}
+	for i := range limit {
+		tr := trees[i]
+		var cv [8]uint32
+		if tr.parts == 1 {
+			cv = top[pos]
+		} else {
+			cv = ChainingValue(MergeEigentree(top[pos:pos+tr.parts], &s.Key, s.Flags))
+		}
+		s.PushSubtree(cv, int(tr.height))
+		pos += tr.parts
+	}
+	if !finalize {
+		return Node{}
+	}
+	last := trees[numTrees-1]
+	var lastCV [8]uint32
+	if last.parts == 1 {
+		lastCV = top[pos]
+	} else {
+		lastCV = ChainingValue(MergeEigentree(top[pos:pos+last.parts], &s.Key, s.Flags))
+	}
+	return s.mergeFinalCV(lastCV)
+}
+
+func (s *TreeStack) pushOrFinalizeBuffers(p []byte, numBufs int, chunkCounter uint64, maxThreads int, finalize bool) Node {
+	const (
+		bufsize   = MaxSIMD * ChunkSize
+		bufHeight = 4 // log2(MaxSIMD)
+	)
+	if numBufs == 0 {
+		return Node{}
+	}
+	if numBufs == 1 {
+		n := compressBufferFull((*[bufsize]byte)(p), &s.Key, chunkCounter, s.Flags)
+		if finalize {
+			return s.MergeFinal(n)
+		}
+		s.PushSubtree(ChainingValue(n), bufHeight)
+		return Node{}
+	}
+	if numBufs <= 7 {
+		var stackCVs [7][8]uint32
+		cvs := stackCVs[:numBufs]
+		compressFullBuffersRange(cvs, p[:numBufs*bufsize], &s.Key, chunkCounter, s.Flags)
+		if !finalize {
+			s.PushEigentrees(cvs)
+			return Node{}
+		}
+		if s.Counter == 0 && numBufs&(numBufs-1) == 0 {
+			return MergeEigentree(cvs, &s.Key, s.Flags)
+		}
+		s.PushEigentrees(cvs[:numBufs-1])
+		return s.mergeFinalCV(cvs[numBufs-1])
+	}
+	procs := ResolveWorkers(maxThreads)
+	if procs <= 1 {
+		return s.pushOrFinalizeBuffersSerial(p, numBufs, chunkCounter, finalize)
+	}
+	return s.pushOrFinalizeBuffersParallel(p, numBufs, chunkCounter, procs, finalize)
 }
 
 // PushBuffers compresses all full MaxSIMD*ChunkSize buffers in p and pushes
-// the resulting eigentrees onto s with O(1) auxiliary memory, using dynamic
-// work-stealing CompressEigentree for every >= 1 MiB power-of-2 subtree.
+// the resulting eigentrees onto s with O(1) auxiliary memory using a single
+// parallel synchronization barrier.
 // Caller must ensure s.Counter is a multiple of MaxSIMD.
 func (s *TreeStack) PushBuffers(p []byte) {
 	s.PushBuffersThreads(p, 0)
@@ -206,75 +471,18 @@ func (s *TreeStack) PushBuffers(p []byte) {
 // to maxThreads (<= 0 uses runtime.GOMAXPROCS(0); 1 runs strictly serially
 // with zero heap allocations).
 func (s *TreeStack) PushBuffersThreads(p []byte, maxThreads int) {
-	const (
-		bufsize   = MaxSIMD * ChunkSize
-		bufHeight = 4 // log2(MaxSIMD)
-		maxPooled = 64
-	)
+	const bufsize = MaxSIMD * ChunkSize
 	numBufs := len(p) / bufsize
 	if numBufs == 0 {
 		return
 	}
-	if numBufs == 1 {
-		buf := (*[bufsize]byte)(p)
-		cv := ChainingValue(compressBufferFull(buf, &s.Key, s.Counter, s.Flags))
-		s.PushSubtree(cv, bufHeight)
-		return
-	}
-	if numBufs <= 7 {
-		var stackCVs [7][8]uint32
-		cvs := stackCVs[:numBufs]
-		compressBufferRange(cvs, p[:numBufs*bufsize], s.Key, s.Counter, s.Flags)
-		s.PushEigentrees(cvs)
-		return
-	}
-	if resolveWorkers(maxThreads) <= 1 {
-		s.pushBuffersSerial(p, numBufs)
-		return
-	}
-	if numBufs <= maxPooled {
-		pooled := cvsPool.Get().(*[maxPooled][8]uint32)
-		cvs := pooled[:numBufs]
-		CompressBuffersThreads(cvs, p[:numBufs*bufsize], &s.Key, s.Counter, s.Flags, maxThreads)
-		s.PushEigentrees(cvs)
-		cvsPool.Put(pooled)
-		return
-	}
-
-	rem := numBufs
-	off := 0
-	for rem > 0 {
-		smallBufs := 0
-		simCounter := s.Counter
-		for smallBufs < rem {
-			bite := min(bits.TrailingZeros64(simCounter), bits.Len64(uint64(rem-smallBufs)*MaxSIMD)-1)
-			treeBufs := 1 << (bite - bufHeight)
-			if treeBufs >= maxPooled || smallBufs+treeBufs > maxPooled {
-				break
-			}
-			smallBufs += treeBufs
-			simCounter += uint64(treeBufs) * MaxSIMD
-		}
-		if smallBufs > 0 {
-			s.PushBuffersThreads(p[off:off+smallBufs*bufsize], maxThreads)
-			off += smallBufs * bufsize
-			rem -= smallBufs
-			continue
-		}
-		bite := min(bits.TrailingZeros64(s.Counter), bits.Len64(uint64(rem)*MaxSIMD)-1)
-		treeBufs := 1 << (bite - bufHeight)
-		treeBytes := treeBufs * bufsize
-		node := CompressEigentreeThreads(p[off:off+treeBytes], &s.Key, s.Counter, s.Flags, maxThreads)
-		s.PushSubtree(ChainingValue(node), bite)
-		off += treeBytes
-		rem -= treeBufs
-	}
+	s.pushOrFinalizeBuffers(p, numBufs, s.Counter, maxThreads, false)
 }
 
-// FinalizeTailBuffers compresses len(p)/bufsize full buffers (which must fit
-// in 1..64 buffers) with O(1) pooled storage, pushes all but the last buffer
-// onto s, and returns the finalized root Node. Caller must ensure s.Counter is
-// a multiple of MaxSIMD and either len(p) >= 2*bufsize or s.Counter > 0.
+// FinalizeTailBuffers compresses all full MaxSIMD*ChunkSize buffers in p with
+// O(1) pooled storage, pushes all prefix subtrees onto s, and returns the
+// finalized root Node. Caller must ensure s.Counter is a multiple of MaxSIMD
+// and either len(p) >= 2*MaxSIMD*ChunkSize or s.Counter > 0.
 func (s *TreeStack) FinalizeTailBuffers(p []byte) Node {
 	return s.FinalizeTailBuffersThreads(p, 0)
 }
@@ -285,26 +493,8 @@ func (s *TreeStack) FinalizeTailBuffers(p []byte) Node {
 func (s *TreeStack) FinalizeTailBuffersThreads(p []byte, maxThreads int) Node {
 	const bufsize = MaxSIMD * ChunkSize
 	numBufs := len(p) / bufsize
-	if numBufs == 1 {
-		buf := (*[bufsize]byte)(p)
-		return s.Finalize(compressBufferFull(buf, &s.Key, s.Counter, s.Flags))
-	}
-	if numBufs <= 7 {
-		var stackCVs [7][8]uint32
-		cvs := stackCVs[:numBufs]
-		compressBufferRange(cvs, p[:numBufs*bufsize], s.Key, s.Counter, s.Flags)
-		s.PushEigentrees(cvs[:numBufs-1])
-		return s.FinalizeCV(cvs[numBufs-1])
-	}
-	if resolveWorkers(maxThreads) <= 1 {
-		return s.finalizeTailBuffersSerial(p, numBufs)
-	}
-	pooled := cvsPool.Get().(*[64][8]uint32)
-	cvs := pooled[:numBufs]
-	CompressBuffersThreads(cvs, p[:numBufs*bufsize], &s.Key, s.Counter, s.Flags, maxThreads)
-	s.PushEigentrees(cvs[:numBufs-1])
-	n := s.FinalizeCV(cvs[numBufs-1])
-	cvsPool.Put(pooled)
+	n := s.pushOrFinalizeBuffers(p, numBufs, s.Counter, maxThreads, true)
+	n.Flags |= FlagRoot
 	return n
 }
 
@@ -342,11 +532,47 @@ func CompressSlice(buf []byte, key *[8]uint32, counter uint64, flags uint32) Nod
 	return mergeSubtrees(&cvs, numChunks, key, flags)
 }
 
-// minBufsPerWorker is the fewest 16 KiB buffers worth assigning to a parallel
-// worker (64 KiB = 4 buffers per worker matches physical core counts on 1 MiB
-// inputs, avoids goroutine overhead on 64 KiB inputs, and keeps adjacent
-// workers on disjoint 64-byte cache lines in cvs).
-const minBufsPerWorker = 4
+// CompressTree compresses an arbitrary-length byte slice b starting at leaf
+// chunk counter and returns its unfinalized root Node (without FlagRoot).
+// Parallel worker goroutines are capped to maxThreads (<= 0 uses
+// runtime.GOMAXPROCS(0); 1 runs strictly serially with zero heap allocations).
+func CompressTree(b []byte, key *[8]uint32, counter uint64, flags uint32, maxThreads int) Node {
+	if len(b) <= BlockSize {
+		return Node{
+			CV:       *key,
+			Block:    PadBlock(b),
+			Counter:  counter,
+			BlockLen: uint32(len(b)),
+			Flags:    FlagChunkStart | FlagChunkEnd | flags,
+		}
+	}
+	if len(b) <= MaxSIMD*ChunkSize {
+		return CompressSlice(b, key, counter, flags)
+	}
+	return compressTreeLarge(b, key, counter, flags, maxThreads)
+}
+
+// CompressRoot compresses an arbitrary-length byte slice b starting at chunk
+// counter 0 and returns its finalized root Node (with FlagRoot set).
+// Parallel worker goroutines are capped to maxThreads (<= 0 uses
+// runtime.GOMAXPROCS(0); 1 runs strictly serially with zero heap allocations).
+func CompressRoot(b []byte, key *[8]uint32, flags uint32, maxThreads int) Node {
+	n := CompressTree(b, key, 0, flags, maxThreads)
+	n.Flags |= FlagRoot
+	return n
+}
+
+func compressTreeLarge(b []byte, key *[8]uint32, counter uint64, flags uint32, maxThreads int) Node {
+	const bufsize = MaxSIMD * ChunkSize
+	numFull := len(b) / bufsize
+	rem := len(b) % bufsize
+	ts := TreeStack{Key: *key, Flags: flags}
+	if rem == 0 {
+		return ts.pushOrFinalizeBuffers(b, numFull, counter, maxThreads, true)
+	}
+	ts.pushOrFinalizeBuffers(b[:numFull*bufsize], numFull, counter, maxThreads, false)
+	return ts.MergeFinal(CompressSlice(b[numFull*bufsize:], key, counter+uint64(numFull)*MaxSIMD, flags))
+}
 
 // CompressBuffers compresses len(cvs) full buffers in parallel, storing their
 // chaining values in cvs.
@@ -359,9 +585,9 @@ func CompressBuffers(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64
 func CompressBuffersThreads(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32, maxThreads int) {
 	numBufs := len(cvs)
 	keyVal := *key
-	workers := min(numBufs/minBufsPerWorker, resolveWorkers(maxThreads))
+	workers := min(numBufs/minBufsPerWorker, ResolveWorkers(maxThreads))
 	if workers <= 1 {
-		compressBufferRange(cvs, buf, keyVal, counter, flags)
+		compressFullBuffersRange(cvs, buf, &keyVal, counter, flags)
 		return
 	}
 	// Flat fan-out onto even-aligned contiguous slices with caller executing
@@ -379,64 +605,13 @@ func CompressBuffersThreads(cvs [][8]uint32, buf []byte, key *[8]uint32, counter
 		go compressBufferWorker(cvs[start:end], buf[start*bufsize:end*bufsize], keyVal, counter+uint64(start)*MaxSIMD, flags, &wg)
 		start = end
 	}
-	compressBufferRange(cvs[start:numBufs], buf[start*bufsize:numBufs*bufsize], keyVal, counter+uint64(start)*MaxSIMD, flags)
+	compressFullBuffersRange(cvs[start:numBufs], buf[start*bufsize:numBufs*bufsize], &keyVal, counter+uint64(start)*MaxSIMD, flags)
 	wg.Wait()
 }
 
 func compressBufferWorker(cvs [][8]uint32, buf []byte, key [8]uint32, counter uint64, flags uint32, wg *sync.WaitGroup) {
 	defer wg.Done()
-	compressBufferRange(cvs, buf, key, counter, flags)
-}
-
-func compressBufferRange(cvs [][8]uint32, buf []byte, key [8]uint32, counter uint64, flags uint32) {
 	compressFullBuffersRange(cvs, buf, &key, counter, flags)
-}
-
-const maxEigentreeSubtrees = 128
-
-type paddedCV struct {
-	cv [8]uint32
-	_  [8]uint32
-}
-
-var eigentreeSlotsPool = sync.Pool{
-	New: func() any { return new([maxEigentreeSubtrees]paddedCV) },
-}
-
-func compressEigentreeWorker(
-	slots *[maxEigentreeSubtrees]paddedCV,
-	next *atomic.Uint64,
-	buf []byte,
-	numSubtrees, bufsPerSubtree int,
-	key [8]uint32,
-	counter uint64,
-	flags uint32,
-	wg *sync.WaitGroup,
-) {
-	defer wg.Done()
-	compressEigentreeDynamicLoop(slots, next, buf, numSubtrees, bufsPerSubtree, &key, counter, flags)
-}
-
-func compressEigentreeDynamicLoop(
-	slots *[maxEigentreeSubtrees]paddedCV,
-	next *atomic.Uint64,
-	buf []byte,
-	numSubtrees, bufsPerSubtree int,
-	key *[8]uint32,
-	counter uint64,
-	flags uint32,
-) {
-	const bufsize = MaxSIMD * ChunkSize
-	subBytes := bufsPerSubtree * bufsize
-	subChunks := uint64(bufsPerSubtree) * MaxSIMD
-	for {
-		idx := int(next.Add(1) - 1)
-		if idx >= numSubtrees {
-			return
-		}
-		off := idx * subBytes
-		slots[idx].cv = ChainingValue(compressEigentreeSerial(buf[off:off+subBytes], bufsPerSubtree, key, counter+uint64(idx)*subChunks, flags))
-	}
 }
 
 // compressEigentreeSerial compresses a power-of-2 number of full buffers
@@ -465,25 +640,8 @@ func compressEigentreeSerial(buf []byte, numBufs int, key *[8]uint32, counter ui
 	panic("blake3/guts: unreachable")
 }
 
-func compressEigentreeStaticWorker(
-	dst *[8]uint32,
-	buf []byte,
-	numBufs int,
-	key [8]uint32,
-	counter uint64,
-	flags uint32,
-	wg *sync.WaitGroup,
-) {
-	defer wg.Done()
-	*dst = ChainingValue(compressEigentreeSerial(buf, numBufs, &key, counter, flags))
-}
-
 // CompressEigentree compresses an aligned power-of-2 slice of full buffers
-// (len(buf) == 2^k * MaxSIMD * ChunkSize, k >= 1) in parallel. Small parallel
-// trees where every worker owns a single subtree dispatch statically with zero
-// atomic contention; larger trees split into finer power-of-2 subtrees claimed
-// dynamically via an atomic index to saturate non-power-of-2 and heterogeneous
-// big.LITTLE topologies while keeping CV storage and top-level merging O(1).
+// (len(buf) == 2^k * MaxSIMD * ChunkSize, k >= 1) in parallel.
 func CompressEigentree(buf []byte, key *[8]uint32, counter uint64, flags uint32) Node {
 	return CompressEigentreeThreads(buf, key, counter, flags, 0)
 }
@@ -492,60 +650,33 @@ func CompressEigentree(buf []byte, key *[8]uint32, counter uint64, flags uint32)
 // goroutines to maxThreads (<= 0 uses runtime.GOMAXPROCS(0); 1 runs strictly
 // serially with zero heap allocations).
 func CompressEigentreeThreads(buf []byte, key *[8]uint32, counter uint64, flags uint32, maxThreads int) Node {
-	const bufsize = MaxSIMD * ChunkSize
-	numBufs := len(buf) / bufsize
-	procs := resolveWorkers(maxThreads)
-	if numBufs < 2*minBufsPerWorker || procs <= 1 {
-		return compressEigentreeSerial(buf, numBufs, key, counter, flags)
-	}
-	maxSubtrees := min(numBufs/minBufsPerWorker, maxEigentreeSubtrees)
-	target := procs * 4
-	numSubtrees := min(1<<bits.Len(uint(target-1)), maxSubtrees)
-	bufsPerSubtree := numBufs / numSubtrees
-	workers := min(numSubtrees, procs)
-	keyVal := *key
-
-	slots := eigentreeSlotsPool.Get().(*[maxEigentreeSubtrees]paddedCV)
-	var wg sync.WaitGroup
-	if numSubtrees == workers {
-		subBytes := bufsPerSubtree * bufsize
-		subChunks := uint64(bufsPerSubtree) * MaxSIMD
-		for w := range workers - 1 {
-			off := w * subBytes
-			wg.Add(1)
-			go compressEigentreeStaticWorker(&slots[w].cv, buf[off:off+subBytes], bufsPerSubtree, keyVal, counter+uint64(w)*subChunks, flags, &wg)
-		}
-		last := workers - 1
-		off := last * subBytes
-		slots[last].cv = ChainingValue(compressEigentreeSerial(buf[off:off+subBytes], bufsPerSubtree, &keyVal, counter+uint64(last)*subChunks, flags))
-		wg.Wait()
-	} else {
-		var next atomic.Uint64
-		for range workers - 1 {
-			wg.Add(1)
-			go compressEigentreeWorker(slots, &next, buf, numSubtrees, bufsPerSubtree, keyVal, counter, flags, &wg)
-		}
-		compressEigentreeDynamicLoop(slots, &next, buf, numSubtrees, bufsPerSubtree, &keyVal, counter, flags)
-		wg.Wait()
-	}
-
-	var top [maxEigentreeSubtrees][8]uint32
-	for i := range numSubtrees {
-		top[i] = slots[i].cv
-	}
-	eigentreeSlotsPool.Put(slots)
-	return MergeEigentree(top[:numSubtrees], key, flags)
+	return CompressTree(buf, key, counter, flags, maxThreads)
 }
 
 // MergeEigentree merges the chaining values of 2^n buffers, returning the
 // root node of their eigentree. It overwrites cvs.
 func MergeEigentree(cvs [][8]uint32, key *[8]uint32, flags uint32) Node {
-	if len(cvs) == 2 {
+	n := len(cvs)
+	if n == 2 {
 		return ParentNode(cvs[0], cvs[1], key, flags)
-	} else if len(cvs) == MaxSIMD {
-		return mergeSubtrees((*[MaxSIMD][8]uint32)(cvs), MaxSIMD, key, flags)
 	}
-	l := ChainingValue(MergeEigentree(cvs[:len(cvs)/2], key, flags))
-	r := ChainingValue(MergeEigentree(cvs[len(cvs)/2:], key, flags))
-	return ParentNode(l, r, key, flags)
+	if n < MaxSIMD {
+		return mergeEigentreeSmall(cvs, key, flags)
+	}
+	for n > MaxSIMD {
+		for i := 0; i < n; i += MaxSIMD {
+			compressParents((*[MaxSIMD][8]uint32)(cvs[i:]), MaxSIMD/2, key, flags)
+			if i > 0 {
+				copy(cvs[i/2:i/2+MaxSIMD/2], cvs[i:i+MaxSIMD/2])
+			}
+		}
+		n /= 2
+	}
+	return mergeSubtrees((*[MaxSIMD][8]uint32)(cvs), MaxSIMD, key, flags)
+}
+
+func mergeEigentreeSmall(cvs [][8]uint32, key *[8]uint32, flags uint32) Node {
+	var tmp [MaxSIMD][8]uint32
+	n := copy(tmp[:], cvs)
+	return mergeSubtrees(&tmp, uint64(n), key, flags)
 }

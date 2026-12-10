@@ -1122,12 +1122,30 @@ func BenchmarkKeyedSum256(b *testing.B) {
 }
 
 func BenchmarkSum256String(b *testing.B) {
-	for _, size := range []int{64, 1024, 16384} {
+	for _, size := range []int{64, 1024, 16384, 65536, 131072, 1 << 20} {
 		s := string(make([]byte, size))
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			b.ReportAllocs()
 			b.SetBytes(int64(size))
 			for b.Loop() {
 				_ = blake3.Sum256String(s)
+			}
+		})
+	}
+}
+
+func BenchmarkWriteString(b *testing.B) {
+	for _, size := range []int{64, 1024, 16384, 131072, 1 << 20} {
+		s := string(make([]byte, size))
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			h := blake3.New(32, nil)
+			var out [32]byte
+			for b.Loop() {
+				h.Reset()
+				_, _ = h.WriteString(s)
+				h.Sum(out[:0])
 			}
 		})
 	}
@@ -1137,6 +1155,7 @@ func BenchmarkReadFrom(b *testing.B) {
 	for _, size := range []int{65536, 1 << 20} {
 		data := make([]byte, size)
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			b.ReportAllocs()
 			b.SetBytes(int64(size))
 			h := blake3.New(32, nil)
 			var br bytes.Reader
@@ -1151,10 +1170,432 @@ func BenchmarkReadFrom(b *testing.B) {
 	}
 }
 
+func BenchmarkReadFromDirect(b *testing.B) {
+	for _, size := range []int{65536, 1 << 20, 4 << 20, 16 << 20} {
+		data := make([]byte, size)
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			h := blake3.New(32, nil)
+			var br bytes.Reader
+			for b.Loop() {
+				h.Reset()
+				br.Reset(data)
+				if _, err := h.ReadFrom(&br); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkSum256NonPow2(b *testing.B) {
 	data := make([]byte, 15<<20) // 15 MiB (960 buffers, non-power-of-2)
+	b.ReportAllocs()
 	b.SetBytes(int64(len(data)))
 	for b.Loop() {
 		_ = blake3.Sum256(data)
 	}
+}
+
+func BenchmarkSum256NonPow2Sizes(b *testing.B) {
+	cases := []struct {
+		name string
+		size int
+	}{
+		{"1.5MiB", 3 << 19},
+		{"3MiB", 3 << 20},
+		{"15MiB", 15 << 20},
+		{"15MiB+7", 15<<20 + 7},
+	}
+	maxSize := 15<<20 + 7
+	buf := make([]byte, maxSize)
+	for _, tc := range cases {
+		data := buf[:tc.size]
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(tc.size))
+			for b.Loop() {
+				_ = blake3.Sum256(data)
+			}
+		})
+	}
+}
+
+func TestStructLayoutAlignment(t *testing.T) {
+	stackField, ok := reflect.TypeFor[guts.TreeStack]().FieldByName("Stack")
+	if !ok {
+		t.Fatal("TreeStack.Stack field not found")
+	}
+	if stackField.Offset != 64 {
+		t.Fatalf("TreeStack.Stack offset = %d, want 64", stackField.Offset)
+	}
+	if sz := reflect.TypeFor[guts.PaddedCV]().Size(); sz != 64 {
+		t.Fatalf("sizeof(guts.PaddedCV) = %d, want 64", sz)
+	}
+	if sz := reflect.TypeFor[blake3.Hasher]().Size(); sz > 3072 {
+		t.Fatalf("sizeof(blake3.Hasher) = %d, want <= 3072", sz)
+	}
+	if w := guts.ResolveWorkers(1); w != 1 {
+		t.Fatalf("ResolveWorkers(1) = %d, want 1", w)
+	}
+	if w := guts.ResolveWorkers(0); w < 1 {
+		t.Fatalf("ResolveWorkers(0) = %d, want >= 1", w)
+	}
+	if w := guts.ResolveWorkers(-5); w != guts.ResolveWorkers(0) {
+		t.Fatalf("ResolveWorkers(-5) = %d, want %d", w, guts.ResolveWorkers(0))
+	}
+	if w := guts.ResolveWorkers(1 << 20); w != guts.ResolveWorkers(0) {
+		t.Fatalf("ResolveWorkers(1<<20) = %d, want %d", w, guts.ResolveWorkers(0))
+	}
+}
+
+func refMergeEigentreeScalar(cvs [][8]uint32, key *[8]uint32, flags uint32) guts.Node {
+	if len(cvs) == 2 {
+		return guts.ParentNode(cvs[0], cvs[1], key, flags)
+	}
+	l := guts.ChainingValue(refMergeEigentreeScalar(cvs[:len(cvs)/2], key, flags))
+	r := guts.ChainingValue(refMergeEigentreeScalar(cvs[len(cvs)/2:], key, flags))
+	return guts.ParentNode(l, r, key, flags)
+}
+
+func referenceTree(data []byte, key [8]uint32, counter uint64, flags uint32) guts.Node {
+	ts := guts.TreeStack{Key: key, Flags: flags}
+	if len(data) == 0 {
+		return guts.CompressChunk(nil, &key, counter, flags)
+	}
+	for len(data) > guts.ChunkSize {
+		cv := guts.ChainingValue(guts.CompressChunk(data[:guts.ChunkSize], &key, counter+ts.Counter, flags))
+		ts.PushSubtree(cv, 0)
+		data = data[guts.ChunkSize:]
+	}
+	return ts.MergeFinal(guts.CompressChunk(data, &key, counter+ts.Counter, flags))
+}
+
+func TestWave2MergeEigentreeVectorized(t *testing.T) {
+	r := rand.New(rand.NewSource(42))
+	var key [8]uint32
+	for i := range key {
+		key[i] = r.Uint32()
+	}
+	for _, n := range []int{2, 4, 8, 16, 32, 64, 128} {
+		orig := make([][8]uint32, n)
+		for i := range orig {
+			for j := range orig[i] {
+				orig[i][j] = r.Uint32()
+			}
+		}
+		for _, tc := range []struct {
+			k     *[8]uint32
+			flags uint32
+		}{
+			{&guts.IV, 0},
+			{&key, guts.FlagKeyedHash},
+		} {
+			work := append([][8]uint32(nil), orig...)
+			got := guts.MergeEigentree(work, tc.k, tc.flags)
+			want := refMergeEigentreeScalar(orig, tc.k, tc.flags)
+			if got != want {
+				t.Fatalf("MergeEigentree(len=%d, flags=%d) mismatch", n, tc.flags)
+			}
+		}
+	}
+}
+
+func TestWave2UnifiedEngineNonPow2AndCounters(t *testing.T) {
+	const bufsize = guts.MaxSIMD * guts.ChunkSize
+	maxLen := 15<<20 + 7
+	data := make([]byte, maxLen)
+	for i := 0; i < len(data); i += 37 {
+		data[i] = byte(i*17 + i>>8)
+	}
+
+	sizes := []int{
+		0, 1, 63, 64, 65, 1024, 16384, 16385,
+		2 * bufsize,
+		4 * bufsize,
+		7 * bufsize,
+		8 * bufsize,
+		9 * bufsize,
+		12 * bufsize,
+		15 * bufsize,
+		3 << 19,    // 1.5 MiB (96 bufs)
+		3 << 20,    // 3 MiB (192 bufs)
+		3<<20 + 17, // 3 MiB + 17 B
+		15 << 20,   // 15 MiB (960 bufs)
+		15<<20 + 7, // 15 MiB + 7 B
+	}
+
+	for _, n := range sizes {
+		in := data[:n]
+		wantTree := referenceTree(in, guts.IV, 0, 0)
+		wantRoot := wantTree
+		wantRoot.Flags |= guts.FlagRoot
+		want256 := guts.Sum256Node(&wantRoot)
+
+		for _, mt := range []int{0, 1, 2, 4} {
+			gotTree := guts.CompressTree(in, &guts.IV, 0, 0, mt)
+			if gotTree != wantTree {
+				t.Fatalf("CompressTree(len=%d, mt=%d) mismatch", n, mt)
+			}
+			if gotTree.Flags&guts.FlagRoot != 0 {
+				t.Fatalf("CompressTree(len=%d, mt=%d) unexpectedly set FlagRoot", n, mt)
+			}
+			gotRoot := guts.CompressRoot(in, &guts.IV, 0, mt)
+			if gotRoot != wantRoot {
+				t.Fatalf("CompressRoot(len=%d, mt=%d) mismatch", n, mt)
+			}
+			if got := blake3.Sum256Threads(in, mt); got != want256 {
+				t.Fatalf("Sum256Threads(len=%d, mt=%d) mismatch", n, mt)
+			}
+		}
+	}
+
+	// Verify CompressTree with arbitrary aligned and unaligned chunk counters.
+	key := guts.BytesToCV([]byte(testVectors.Key))
+	for _, ctr := range []uint64{1, 16, 48, 1024, (1 << 32) - 16} {
+		for _, n := range []int{64, 16384, 16385, 8 * bufsize, 15*bufsize + 333, 3<<19 + 7} {
+			in := data[:n]
+			want := referenceTree(in, key, ctr, guts.FlagKeyedHash)
+			for _, mt := range []int{0, 1, 3} {
+				got := guts.CompressTree(in, &key, ctr, guts.FlagKeyedHash, mt)
+				if got != want {
+					t.Fatalf("CompressTree(len=%d, ctr=%d, mt=%d) mismatch", n, ctr, mt)
+				}
+			}
+		}
+	}
+
+	// Verify PushBuffersThreads + FinalizeTailBuffersThreads from non-zero s.Counter.
+	for _, prefixBufs := range []int{1, 3, 7, 16} {
+		for _, tailBufs := range []int{8, 9, 15, 63, 64, 65, 96, 192} {
+			total := (prefixBufs + tailBufs) * bufsize
+			in := data[:total]
+			want := blake3.Sum256(in)
+
+			ts := guts.TreeStack{Key: guts.IV}
+			ts.PushBuffersThreads(in[:prefixBufs*bufsize], 0)
+			root := ts.FinalizeTailBuffersThreads(in[prefixBufs*bufsize:], 0)
+			if got := guts.Sum256Node(&root); got != want {
+				t.Fatalf("FinalizeTailBuffersThreads(prefix=%d, tail=%d) mismatch", prefixBufs, tailBufs)
+			}
+
+			ts2 := guts.TreeStack{Key: guts.IV}
+			ts2.PushBuffersThreads(in[:prefixBufs*bufsize], 1)
+			ts2.PushBuffersThreads(in[prefixBufs*bufsize:total-bufsize], 0)
+			root2 := ts2.Finalize(guts.CompressSlice(in[total-bufsize:], &guts.IV, ts2.Counter, 0))
+			if got := guts.Sum256Node(&root2); got != want {
+				t.Fatalf("PushBuffersThreads(prefix=%d, tail=%d) mismatch", prefixBufs, tailBufs)
+			}
+		}
+	}
+}
+
+func TestWave2XOFAndWriteRootOutput(t *testing.T) {
+	in := testInput[:5000]
+	h := blake3.New(32, nil)
+	h.Write(in)
+
+	const maxOut = 300000
+	golden := make([]byte, maxOut)
+	var serialXOF blake3.OutputReader
+	h.InitXOF(&serialXOF)
+	serialXOF.SetMaxThreads(1)
+	if n, err := serialXOF.Read(golden); err != nil || n != maxOut {
+		t.Fatalf("serial XOF Read: n=%d err=%v", n, err)
+	}
+
+	// Exercise every branch of writeRootOutput via Hasher.Sum and DeriveKey.
+	outLens := []int{
+		0, 1, 31, 32, 33, 63, 64, 65, 96, 127, 128, 129, 256,
+		1023, 1024, 1025, 1088, 1089, 2048, 2500, 65536, 131072, 131073, 200000, maxOut,
+	}
+	for _, olen := range outLens {
+		hs := blake3.New(olen, nil)
+		hs.Write(in)
+		got := hs.Sum(nil)
+		if !bytes.Equal(got, golden[:olen]) {
+			t.Fatalf("Hasher.Sum(outLen=%d) mismatch", olen)
+		}
+
+		// Parallel OutputReader with non-power-of-2 sizes and varied maxThreads.
+		for _, mt := range []int{0, 1, 2, 4} {
+			var or blake3.OutputReader
+			h.InitXOF(&or)
+			or.SetMaxThreads(mt)
+			buf := make([]byte, olen)
+			if n, err := or.Read(buf); err != nil || n != olen {
+				t.Fatalf("XOF.Read(len=%d, mt=%d): n=%d err=%v", olen, mt, n, err)
+			}
+			if !bytes.Equal(buf, golden[:olen]) {
+				t.Fatalf("XOF.Read(len=%d, mt=%d) mismatch", olen, mt)
+			}
+		}
+	}
+
+	// DeriveKey consistency across writeRootOutput sizes.
+	const ctx = "wave2 writeRootOutput test context"
+	bigDK := make([]byte, 200000)
+	blake3.DeriveKey(bigDK, ctx, in)
+	for _, olen := range []int{0, 1, 32, 64, 65, 128, 129, 1024, 1088, 2048, 131072, 150000} {
+		got := make([]byte, olen)
+		blake3.DeriveKey(got, ctx, in)
+		if !bytes.Equal(got, bigDK[:olen]) {
+			t.Fatalf("DeriveKey(outLen=%d) prefix mismatch", olen)
+		}
+	}
+}
+
+func TestWave2ReadFromAndStrings(t *testing.T) {
+	const maxLen = 9<<20 + 555
+	data := make([]byte, maxLen)
+	for i := 0; i < len(data); i += 29 {
+		data[i] = byte(i*13 + i>>10)
+	}
+
+	// ReadFrom across 256 KiB -> 1 MiB -> 4 MiB adaptive promotion tiers.
+	readFromSizes := []int{
+		0, 64 << 10, 256 << 10, 256<<10 + 1, 512 << 10,
+		1 << 20, 1<<20 + 17, 3 << 19, 3 << 20, 5<<20 + 137, maxLen,
+	}
+	for _, n := range readFromSizes {
+		in := data[:n]
+		want := blake3.Sum256(in)
+		for _, mt := range []int{0, 1} {
+			h := blake3.New(32, nil)
+			h.SetMaxThreads(mt)
+			copied, err := io.Copy(h, bytes.NewReader(in))
+			if err != nil || copied != int64(n) {
+				t.Fatalf("ReadFrom(len=%d, mt=%d): copied=%d err=%v", n, mt, copied, err)
+			}
+			if !bytes.Equal(h.Sum(nil), want[:]) {
+				t.Fatalf("ReadFrom(len=%d, mt=%d) digest mismatch", n, mt)
+			}
+		}
+	}
+
+	// Odd chunked reader crossing promotion tiers and mid-stream error after promotion.
+	h := blake3.New(32, nil)
+	cr := &chunkedReader{data: data[:5<<20+137], chunkSize: 65537, eofWithN: true}
+	if copied, err := h.ReadFrom(cr); err != nil || copied != int64(len(cr.data)) {
+		t.Fatalf("chunked large ReadFrom: copied=%d err=%v", copied, err)
+	}
+	if want := blake3.Sum256(cr.data); !bytes.Equal(h.Sum(nil), want[:]) {
+		t.Fatal("chunked large ReadFrom digest mismatch")
+	}
+
+	errBoom := errors.New("boom-after-promote")
+	h.Reset()
+	crErr := &chunkedReader{data: data[:2<<20], chunkSize: 131072, failAt: 3<<19 + 333, failErr: errBoom}
+	if copied, err := h.ReadFrom(crErr); !errors.Is(err, errBoom) || copied != 3<<19+333 {
+		t.Fatalf("error after promotion ReadFrom: copied=%d err=%v", copied, err)
+	}
+	if want := blake3.Sum256(data[:3<<19+333]); !bytes.Equal(h.Sum(nil), want[:]) {
+		t.Fatal("error after promotion partial digest mismatch")
+	}
+
+	// Sum256String and WriteString >= 128 KiB (including > 4 MiB streaming path).
+	strSizes := []int{
+		128<<10 - 1, 128 << 10, 128<<10 + 1, 192 << 10,
+		256 << 10, 256<<10 + 17, 1 << 20, 1<<20 + 33,
+		3 << 19, 3 << 20, 4 << 20, 4<<20 + 1, 4<<20 + 16384, 5<<20 + 777,
+	}
+	fullStr := string(data[:5<<20+777])
+	for _, n := range strSizes {
+		in := data[:n]
+		s := fullStr[:n]
+		want := blake3.Sum256(in)
+		if got := blake3.Sum256String(s); got != want {
+			t.Fatalf("Sum256String(len=%d) mismatch", n)
+		}
+		for _, mt := range []int{0, 1} {
+			hs := blake3.New(32, nil)
+			hs.SetMaxThreads(mt)
+			if wn, err := hs.WriteString(s); err != nil || wn != n {
+				t.Fatalf("WriteString(len=%d, mt=%d): n=%d err=%v", n, mt, wn, err)
+			}
+			if !bytes.Equal(hs.Sum(nil), want[:]) {
+				t.Fatalf("WriteString(len=%d, mt=%d) digest mismatch", n, mt)
+			}
+		}
+	}
+
+	// Prefixed WriteString crossing parallel boundary, then trailing Write/WriteString.
+	for _, prefix := range []int{0, 500, 5000, 16384} {
+		for _, mid := range []int{128 << 10, 128<<10 + 500, 256<<10 + 3000, 1 << 20} {
+			total := prefix + mid + 777
+			hs := blake3.New(32, nil)
+			hs.Write(data[:prefix])
+			hs.WriteString(fullStr[prefix : prefix+mid])
+			hs.WriteString(fullStr[prefix+mid : total])
+			want := blake3.Sum256(data[:total])
+			if !bytes.Equal(hs.Sum(nil), want[:]) {
+				t.Fatalf("prefixed WriteString(prefix=%d, mid=%d) mismatch", prefix, mid)
+			}
+		}
+	}
+}
+
+func TestWave2ZeroAllocs(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("skipping alloc assertions in short or race mode")
+	}
+	bigNonPow2 := make([]byte, 3<<20+7) // 3 MiB + 7 B
+	bigExact := make([]byte, 3<<20)     // 3 MiB
+	str64K := string(testInput[:65536])
+	str256K := string(make([]byte, 256<<10))
+	var out32 [32]byte
+	var out128 [128]byte
+	var out2048 [2048]byte
+
+	if n := testing.AllocsPerRun(5, func() { out32 = blake3.Sum256Threads(bigNonPow2, 1) }); n != 0 {
+		t.Fatalf("Sum256Threads(3MiB+7, 1): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(5, func() { out32 = blake3.Sum256Threads(bigExact, 1) }); n != 0 {
+		t.Fatalf("Sum256Threads(3MiB, 1): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(5, func() { _ = guts.CompressTree(bigNonPow2, &guts.IV, 16, 0, 1) }); n != 0 {
+		t.Fatalf("guts.CompressTree(3MiB+7, 1): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(20, func() { out32 = blake3.Sum256String(str64K) }); n != 0 {
+		t.Fatalf("Sum256String(64KiB): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(20, func() { blake3.DeriveKey(out128[:], "ctx", testInput[:64]) }); n != 0 {
+		t.Fatalf("DeriveKey(128B): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(20, func() { blake3.DeriveKey(out2048[:], "ctx", testInput[:64]) }); n != 0 {
+		t.Fatalf("DeriveKey(2048B): got %v allocs/op, want 0", n)
+	}
+
+	h := blake3.New(32, nil)
+	h.SetMaxThreads(1)
+	// Warm bigBuf once for serial WriteString.
+	h.WriteString(str256K)
+	if n := testing.AllocsPerRun(5, func() { h.Reset(); h.WriteString(str256K) }); n != 0 {
+		t.Fatalf("Hasher(maxThreads=1).WriteString(256KiB): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(5, func() { h.Reset(); h.Write(bigNonPow2) }); n != 0 {
+		t.Fatalf("Hasher(maxThreads=1).Write(3MiB+7): got %v allocs/op, want 0", n)
+	}
+
+	var br bytes.Reader
+	br.Reset(bigNonPow2[:3<<19])
+	h.Reset()
+	h.ReadFrom(&br)
+	if n := testing.AllocsPerRun(5, func() {
+		h.Reset()
+		br.Reset(bigNonPow2[:3<<19])
+		h.ReadFrom(&br)
+	}); n != 0 {
+		t.Fatalf("ReadFrom(1.5MiB, maxThreads=1): got %v allocs/op, want 0", n)
+	}
+
+	var or blake3.OutputReader
+	xofDst := make([]byte, 300000)
+	h.InitXOF(&or)
+	if n := testing.AllocsPerRun(5, func() { or.Seek(0, io.SeekStart); or.Read(xofDst) }); n != 0 {
+		t.Fatalf("OutputReader(maxThreads=1).Read(300KB): got %v allocs/op, want 0", n)
+	}
+
+	_ = out32
 }
