@@ -74,7 +74,7 @@ vet:
 	GOEXPERIMENT= $(GO) vet ./...
 
 cross-check:
-	@for pair in linux/amd64 linux/arm64 linux/386 linux/arm darwin/amd64 darwin/arm64 windows/amd64 wasip1/wasm js/wasm; do \
+	@for pair in linux/amd64 linux/arm64 linux/386 linux/arm linux/riscv64 linux/s390x darwin/amd64 darwin/arm64 windows/amd64 wasip1/wasm js/wasm; do \
 		os="$${pair%/*}"; arch="$${pair#*/}"; \
 		for exp in simd ""; do \
 			GOOS="$$os" GOARCH="$$arch" GOEXPERIMENT="$$exp" $(GO) vet ./...; \
@@ -87,8 +87,8 @@ lint:
 	GOEXPERIMENT=simd $(GOLANGCI_LINT) run --timeout 10m ./...
 	GOEXPERIMENT= $(GOLANGCI_LINT) run --timeout 10m ./...
 	@linter=$$($(GO) tool -n -modfile=tools/golangci-lint.mod golangci-lint); \
-	GOOS=linux GOARCH=arm64 GOEXPERIMENT=simd "$$linter" run --timeout 5m ./guts; \
-	GOOS=wasip1 GOARCH=wasm GOEXPERIMENT=simd "$$linter" run --timeout 5m ./guts
+	GOOS=linux GOARCH=arm64 GOEXPERIMENT=simd "$$linter" run --timeout 5m ./guts ./lthash; \
+	GOOS=wasip1 GOARCH=wasm GOEXPERIMENT=simd "$$linter" run --timeout 5m ./guts ./lthash
 
 modernize:
 	GOEXPERIMENT=simd $(GO) fix ./...
@@ -123,6 +123,7 @@ docs-check:
 	$(GO) doc -all -ex . >/dev/null
 	$(GO) doc -all -ex ./bao >/dev/null
 	$(GO) doc -all -ex ./guts >/dev/null
+	$(GO) doc -all -ex ./lthash >/dev/null
 	GOEXPERIMENT=simd $(GO) test -count=1 -run='^Example' ./...
 	GOEXPERIMENT= $(GO) test -count=1 -run='^Example' ./...
 

@@ -52,16 +52,17 @@ type ltCore struct {
 	state         [stateSize]byte
 	itemCV        [8]uint32
 	checksumCV    [8]uint32
+	itemDeriver   blake3.KeyDeriver
 	itemFlags     uint32
 	checksumFlags uint32
 	variant       uint8
 }
 
 func newCoreContext(context string, variant uint8, checksumPrefix string) ltCore {
-	// TODO(wave3): simplify context CV derivation to blake3.NewKeyDeriver once Wave 3 lands.
 	return ltCore{
 		itemCV:        deriveContextCVParts("", context),
 		checksumCV:    deriveContextCVParts(checksumPrefix, context),
+		itemDeriver:   blake3.NewKeyDeriver(context),
 		itemFlags:     guts.FlagDeriveKeyMaterial,
 		checksumFlags: guts.FlagDeriveKeyMaterial,
 		variant:       variant,
@@ -72,12 +73,9 @@ func newCoreKeyed(key *[32]byte, variant uint8, domainCV *[8]uint32) ltCore {
 	if key == nil {
 		panic("lthash: nil key")
 	}
-	block := guts.PadBlock(key[:])
-	checksumCV := guts.CompressCV(
+	checksumCV := guts.CompressCVBlock(
 		domainCV,
-		&block,
-		0,
-		uint32(len(key)),
+		key[:],
 		guts.FlagChunkStart|guts.FlagChunkEnd|guts.FlagRoot|guts.FlagDeriveKeyMaterial,
 	)
 	return ltCore{
@@ -94,8 +92,20 @@ func (c *ltCore) initialized(expectedVariant uint8) bool {
 		(c.itemFlags == guts.FlagDeriveKeyMaterial || c.itemFlags == guts.FlagKeyedHash)
 }
 
+func (c *ltCore) newItemHasher(expectedVariant uint8) *blake3.Hasher {
+	if !c.initialized(expectedVariant) {
+		panic(errUninitialized)
+	}
+	if c.itemFlags == guts.FlagDeriveKeyMaterial {
+		return c.itemDeriver.NewHasher(32)
+	}
+	var key [32]byte
+	guts.PutCV(key[:], c.itemCV)
+	return blake3.New(32, key[:])
+}
+
 func (c *ltCore) expandItem(out *[stateSize]byte, item []byte) {
-	root := compressRoot(item, &c.itemCV, c.itemFlags)
+	root := guts.CompressRoot(item, &c.itemCV, c.itemFlags, 0)
 	guts.CompressBlocksRun(out[:], &root)
 }
 
@@ -111,8 +121,7 @@ func expandHash(out *[stateSize]byte, ih *blake3.Hasher) {
 }
 
 func (c *ltCore) checksum() [32]byte {
-	root := guts.CompressSlice(c.state[:], &c.checksumCV, 0, c.checksumFlags)
-	root.Flags |= guts.FlagRoot
+	root := guts.CompressRoot(c.state[:], &c.checksumCV, c.checksumFlags, 0)
 	return guts.Sum256Node(&root)
 }
 
@@ -165,12 +174,9 @@ func deriveContextCVParts(prefix, ctx string) [8]uint32 {
 		var buf [guts.BlockSize]byte
 		n := copy(buf[:], prefix)
 		copy(buf[n:], ctx)
-		block := guts.PadBlock(buf[:])
-		return guts.CompressCV(
+		return guts.CompressCVBlock(
 			&guts.IV,
-			&block,
-			0,
-			uint32(total),
+			buf[:total],
 			guts.FlagChunkStart|guts.FlagChunkEnd|guts.FlagRoot|guts.FlagDeriveKeyContext,
 		)
 	}
@@ -194,59 +200,6 @@ func deriveContextCVParts(prefix, ctx string) [8]uint32 {
 	feed(prefix)
 	feed(ctx)
 	return guts.ChainingValue(ts.Finalize(guts.CompressChunk(chunk[:fill], &ts.Key, ts.Counter, ts.Flags)))
-}
-
-// compressRoot computes the finalized root Node for b under (key, flags),
-// staying zero-allocation on the stack for <= 112 KiB and engaging multi-core
-// parallelism for >= 128 KiB.
-// TODO(wave2): replace with guts.CompressRoot(b, key, flags, 0) once Wave 2 lands.
-func compressRoot(b []byte, key *[8]uint32, flags uint32) guts.Node {
-	if len(b) <= guts.BlockSize {
-		return guts.Node{
-			CV:       *key,
-			Block:    guts.PadBlock(b),
-			BlockLen: uint32(len(b)),
-			Flags:    guts.FlagChunkStart | guts.FlagChunkEnd | guts.FlagRoot | flags,
-		}
-	}
-	if len(b) <= simdBufSize {
-		n := guts.CompressSlice(b, key, 0, flags)
-		n.Flags |= guts.FlagRoot
-		return n
-	}
-	return compressRootLarge(b, key, flags)
-}
-
-//go:noinline
-func compressRootLarge(b []byte, key *[8]uint32, flags uint32) guts.Node {
-	numFull := len(b) / simdBufSize
-	rem := len(b) % simdBufSize
-
-	if rem == 0 && numFull >= 2 && numFull&(numFull-1) == 0 {
-		n := guts.CompressEigentreeThreads(b, key, 0, flags, 0)
-		n.Flags |= guts.FlagRoot
-		return n
-	}
-
-	ts := guts.TreeStack{Key: *key, Flags: flags}
-	if rem > 0 {
-		ts.PushBuffersThreads(b[:numFull*simdBufSize], 0)
-		return ts.Finalize(guts.CompressSlice(b[numFull*simdBufSize:], key, ts.Counter, flags))
-	}
-
-	if numFull <= 64 {
-		return ts.FinalizeTailBuffersThreads(b, 0)
-	}
-	lastBufs := numFull & -numFull
-	if lastBufs >= 64 {
-		prefix := (numFull - lastBufs) * simdBufSize
-		ts.PushBuffersThreads(b[:prefix], 0)
-		last := guts.CompressEigentreeThreads(b[prefix:], key, ts.Counter, flags, 0)
-		return ts.Finalize(last)
-	}
-	bigBufs := numFull &^ 63
-	ts.PushBuffersThreads(b[:bigBufs*simdBufSize], 0)
-	return ts.FinalizeTailBuffersThreads(b[bigBufs*simdBufSize:], 0)
 }
 
 func compressRootString(s string, key *[8]uint32, flags uint32) guts.Node {
@@ -311,9 +264,14 @@ func NewKeyed16(key *[32]byte) *Hash16 {
 	return &Hash16{core: newCoreKeyed(key, variant16, &keyedChecksumDomainCV16)}
 }
 
-// TODO(wave3): add (*Hash16).NewItemHasher() *blake3.Hasher using
-// blake3.KeyDeriver.NewHasher(32) for context mode and blake3.New(32, key)
-// for keyed mode once Wave 3 lands.
+// NewItemHasher returns a streaming [*blake3.Hasher] pre-configured with h's
+// item domain (derive-key context or 32-byte secret key). Writing an item to
+// the returned hasher and passing it to [Hash16.AddHash], [Hash16.RemoveHash],
+// or [Hash16.AddHashWeighted] produces output bit-identical to [Hash16.Add],
+// [Hash16.Remove], or [Hash16.AddWeighted]. It panics if h is uninitialized.
+func (h *Hash16) NewItemHasher() *blake3.Hasher {
+	return h.core.newItemHasher(variant16)
+}
 
 // Add inserts item into the multiset.
 func (h *Hash16) Add(item []byte) {
@@ -491,9 +449,14 @@ func NewKeyed32(key *[32]byte) *Hash32 {
 	return &Hash32{core: newCoreKeyed(key, variant32, &keyedChecksumDomainCV32)}
 }
 
-// TODO(wave3): add (*Hash32).NewItemHasher() *blake3.Hasher using
-// blake3.KeyDeriver.NewHasher(32) for context mode and blake3.New(32, key)
-// for keyed mode once Wave 3 lands.
+// NewItemHasher returns a streaming [*blake3.Hasher] pre-configured with h's
+// item domain (derive-key context or 32-byte secret key). Writing an item to
+// the returned hasher and passing it to [Hash32.AddHash], [Hash32.RemoveHash],
+// or [Hash32.AddHashWeighted] produces output bit-identical to [Hash32.Add],
+// [Hash32.Remove], or [Hash32.AddWeighted]. It panics if h is uninitialized.
+func (h *Hash32) NewItemHasher() *blake3.Hasher {
+	return h.core.newItemHasher(variant32)
+}
 
 // Add inserts item into the multiset.
 func (h *Hash32) Add(item []byte) {

@@ -12,7 +12,8 @@
 //   - No assembly (.s, .S, .sx), object (.syso), or C (.c, .h) files exist in
 //     the repository.
 //   - No Go source file imports "unsafe" or "C".
-//   - Direct "simd/archsimd" imports are confined to guts/*_simd.go files.
+//   - Direct "simd/archsimd" imports are confined to guts/*_simd.go and
+//     lthash/*_simd.go files.
 package main
 
 import (
@@ -88,7 +89,7 @@ func auditGraph(data []byte, p policy) error {
 
 func allowedArchSIMDFile(rel string) bool {
 	rel = filepath.ToSlash(rel)
-	return strings.HasPrefix(rel, "guts/") && strings.HasSuffix(rel, "_simd.go")
+	return (strings.HasPrefix(rel, "guts/") || strings.HasPrefix(rel, "lthash/")) && strings.HasSuffix(rel, "_simd.go")
 }
 
 func audit(root string) error {
@@ -125,7 +126,7 @@ func audit(root string) error {
 					return fmt.Errorf("%s: %q import prohibited", rel, name)
 				}
 				if (name == "simd/archsimd" || strings.HasPrefix(name, "simd/archsimd/")) && !allowedArchSIMDFile(rel) {
-					return fmt.Errorf("%s: simd/archsimd import allowed only in guts/*_simd.go", rel)
+					return fmt.Errorf("%s: simd/archsimd import allowed only in guts/*_simd.go and lthash/*_simd.go", rel)
 				}
 			}
 			return nil
@@ -173,6 +174,7 @@ var targetConfigs = [][]string{
 	{"GOOS=linux", "GOARCH=arm64", "GOEXPERIMENT=simd"}, {"GOOS=linux", "GOARCH=arm64", "GOEXPERIMENT="},
 	{"GOOS=linux", "GOARCH=386", "GOEXPERIMENT=simd"}, {"GOOS=linux", "GOARCH=386", "GOEXPERIMENT="},
 	{"GOOS=linux", "GOARCH=riscv64", "GOEXPERIMENT=simd"}, {"GOOS=linux", "GOARCH=riscv64", "GOEXPERIMENT="},
+	{"GOOS=linux", "GOARCH=s390x", "GOEXPERIMENT=simd"}, {"GOOS=linux", "GOARCH=s390x", "GOEXPERIMENT="},
 	{"GOOS=darwin", "GOARCH=amd64", "GOEXPERIMENT=simd"}, {"GOOS=darwin", "GOARCH=amd64", "GOEXPERIMENT="},
 	{"GOOS=darwin", "GOARCH=arm64", "GOEXPERIMENT=simd"}, {"GOOS=darwin", "GOARCH=arm64", "GOEXPERIMENT="},
 	{"GOOS=windows", "GOARCH=amd64", "GOEXPERIMENT=simd"}, {"GOOS=windows", "GOARCH=amd64", "GOEXPERIMENT="},

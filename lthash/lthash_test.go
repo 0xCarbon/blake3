@@ -628,6 +628,123 @@ func TestAddWeightedAndAddHashWeighted(t *testing.T) {
 	}
 }
 
+func TestNewItemHasherParity(t *testing.T) {
+	sizes := []int{0, 1, 63, 64, 65, 1024, 1025, 16384, 16385, 131072, 140000}
+	weights := []int64{0, 1, -1, 5, -7}
+
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i*11 + 5)
+	}
+
+	writeSplit := func(ih *blake3.Hasher, data []byte) {
+		if len(data) == 0 {
+			return
+		}
+		cut := len(data) / 3
+		_, _ = ih.Write(data[:cut])
+		_, _ = ih.Write(data[cut:])
+	}
+
+	check16 := func(name string, ctor func() *Hash16) {
+		t.Helper()
+		for _, sz := range sizes {
+			item := makeTestBytes(sz, 0x42)
+			hSingle := ctor()
+			hStream := ctor()
+			ih := hStream.NewItemHasher()
+			writeSplit(ih, item)
+
+			hSingle.Add(item)
+			hStream.AddHash(ih)
+			if !hSingle.Equal(hStream) || hSingle.Checksum() != hStream.Checksum() {
+				t.Fatalf("%s Add vs NewItemHasher+AddHash mismatch at len=%d", name, sz)
+			}
+
+			// Verify cloned item hasher and RemoveHash cancel cleanly without mutating ih.
+			cloned, err := ih.Clone()
+			if err != nil {
+				t.Fatalf("%s ih.Clone: %v", name, err)
+			}
+			hStream.RemoveHash(cloned.(*blake3.Hasher))
+			if !hStream.Equal(ctor()) {
+				t.Fatalf("%s RemoveHash failed at len=%d", name, sz)
+			}
+
+			for _, w := range weights {
+				hwSingle := ctor()
+				hwStream := ctor()
+				hwSingle.AddWeighted(item, w)
+				hwStream.AddHashWeighted(ih, w)
+				if !hwSingle.Equal(hwStream) || hwSingle.Checksum() != hwStream.Checksum() {
+					t.Fatalf("%s AddWeighted(%d) vs AddHashWeighted mismatch at len=%d", name, w, sz)
+				}
+			}
+		}
+	}
+
+	check32 := func(name string, ctor func() *Hash32) {
+		t.Helper()
+		for _, sz := range sizes {
+			item := makeTestBytes(sz, 0x73)
+			hSingle := ctor()
+			hStream := ctor()
+			ih := hStream.NewItemHasher()
+			writeSplit(ih, item)
+
+			hSingle.Add(item)
+			hStream.AddHash(ih)
+			if !hSingle.Equal(hStream) || hSingle.Checksum() != hStream.Checksum() {
+				t.Fatalf("%s Add vs NewItemHasher+AddHash mismatch at len=%d", name, sz)
+			}
+
+			cloned, err := ih.Clone()
+			if err != nil {
+				t.Fatalf("%s ih.Clone: %v", name, err)
+			}
+			hStream.RemoveHash(cloned.(*blake3.Hasher))
+			if !hStream.Equal(ctor()) {
+				t.Fatalf("%s RemoveHash failed at len=%d", name, sz)
+			}
+
+			for _, w := range weights {
+				hwSingle := ctor()
+				hwStream := ctor()
+				hwSingle.AddWeighted(item, w)
+				hwStream.AddHashWeighted(ih, w)
+				if !hwSingle.Equal(hwStream) || hwSingle.Checksum() != hwStream.Checksum() {
+					t.Fatalf("%s AddWeighted(%d) vs AddHashWeighted mismatch at len=%d", name, w, sz)
+				}
+			}
+		}
+	}
+
+	check16("New16(short)", func() *Hash16 { return New16("lthash item hasher ctx") })
+	check16("New16(long)", func() *Hash16 { return New16(strings.Repeat("ctx-", 40)) })
+	check16("NewKeyed16", func() *Hash16 { return NewKeyed16(&key) })
+	check32("New32(short)", func() *Hash32 { return New32("lthash item hasher ctx") })
+	check32("New32(long)", func() *Hash32 { return New32(strings.Repeat("ctx-", 40)) })
+	check32("NewKeyed32", func() *Hash32 { return NewKeyed32(&key) })
+
+	// Uninitialized receivers must panic on NewItemHasher.
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"zero Hash16.NewItemHasher", func() { var h Hash16; _ = h.NewItemHasher() }},
+		{"zero Hash32.NewItemHasher", func() { var h Hash32; _ = h.NewItemHasher() }},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s did not panic", tc.name)
+				}
+			}()
+			tc.fn()
+		}()
+	}
+}
+
 func TestDomainAndVariantSeparation(t *testing.T) {
 	var key1, key2 [32]byte
 	key1[0] = 1

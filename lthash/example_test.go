@@ -5,7 +5,6 @@ package lthash_test
 import (
 	"fmt"
 
-	"github.com/0xCarbon/blake3"
 	"github.com/0xCarbon/blake3/lthash"
 )
 
@@ -40,9 +39,13 @@ func ExampleHash16() {
 func ExampleHash32_AddWeighted() {
 	const ctx = "example.com 2026-01-01 zset ledger v1"
 
-	// Signed Z-set updates using O(1) modular multiply-accumulate.
+	// Signed Z-set updates using O(1) modular multiply-accumulate and streaming
+	// NewItemHasher parity.
 	batch := lthash.New32(ctx)
-	batch.AddWeighted([]byte("sku:apple"), 5)
+	ih := batch.NewItemHasher()
+	_, _ = ih.Write([]byte("sku:"))
+	_, _ = ih.Write([]byte("apple"))
+	batch.AddHashWeighted(ih, 5)
 	batch.AddWeighted([]byte("sku:apple"), -2)
 
 	incremental := lthash.New32(ctx)
@@ -60,9 +63,9 @@ func ExampleNewKeyed16() {
 	var key [32]byte
 	copy(key[:], "super-secret-32-byte-key-0123456")
 
-	// Stream a large item through a keyed BLAKE3 hasher and feed it via AddHash.
+	// Stream a large item through NewItemHasher and feed it via AddHash.
 	src := lthash.NewKeyed16(&key)
-	ih := blake3.New(32, key[:])
+	ih := src.NewItemHasher()
 	_, _ = ih.Write([]byte("chunk-1:"))
 	_, _ = ih.Write([]byte("chunk-2"))
 	src.AddHash(ih)
@@ -77,7 +80,7 @@ func ExampleNewKeyed16() {
 		panic(err)
 	}
 
-	// Peer's single-shot Add matches the streamed AddHash bit-for-bit.
+	// Peer's single-shot Remove matches the streamed AddHash bit-for-bit.
 	peer.Remove([]byte("chunk-1:chunk-2"))
 	fmt.Println("wire bytes:", len(wire))
 	fmt.Println("empty after remove:", peer.Equal(lthash.NewKeyed16(&key)))

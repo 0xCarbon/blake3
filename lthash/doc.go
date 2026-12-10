@@ -29,6 +29,12 @@
 //     keyed mode under the caller's 32-byte secret key and compute [Hash16.Checksum]
 //     / [Hash32.Checksum] under a variant-specific subkey derived from that key.
 //
+// For streaming or multi-part items, [Hash16.NewItemHasher] and
+// [Hash32.NewItemHasher] return a [*github.com/0xCarbon/blake3.Hasher]
+// pre-configured with the accumulator's exact item domain so
+// AddHash / RemoveHash / AddHashWeighted produce bit-identical results to
+// single-shot Add / Remove / AddWeighted.
+//
 // Both [Hash16] and [Hash32] implement [encoding.BinaryMarshaler],
 // [encoding.BinaryUnmarshaler], and [encoding.BinaryAppender] using a fixed
 // 2056-byte little-endian wire format that carries only the versioned header,
