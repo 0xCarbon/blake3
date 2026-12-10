@@ -4,6 +4,7 @@ package blake3_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"testing"
 
@@ -229,6 +230,20 @@ func FuzzHasherUnmarshalBinary(f *testing.F) {
 		if err != nil {
 			t.Fatalf("Clone after UnmarshalBinary failed: %v", err)
 		}
+		preSum := h.Sum(nil)
+		preXOF := make([]byte, len(preSum))
+		if _, err := io.ReadFull(h.XOF(), preXOF); err != nil {
+			t.Fatalf("XOF after UnmarshalBinary failed: %v", err)
+		}
+		if !bytes.Equal(preSum, preXOF) {
+			t.Fatal("Sum vs XOF mismatch after UnmarshalBinary")
+		}
+		// Skip Write if appending tail would exceed BLAKE3's 2^64-1 byte input limit.
+		counter := binary.LittleEndian.Uint64(remarshaled[12:20])
+		buflen := int(binary.LittleEndian.Uint16(remarshaled[52:54]))
+		if counter >= (1<<54)-core.MaxSIMD && buflen+len(tail) >= core.MaxSIMD*core.ChunkSize {
+			return
+		}
 		_, _ = h.Write(tail)
 		_, _ = h2.Write(tail)
 		_, _ = cl.Write(tail)
@@ -236,6 +251,13 @@ func FuzzHasherUnmarshalBinary(f *testing.F) {
 		s1 := h.Sum(nil)
 		if !bytes.Equal(s1, h2.Sum(nil)) || !bytes.Equal(s1, cl.Sum(nil)) {
 			t.Fatal("digest mismatch after UnmarshalBinary round-trip")
+		}
+		postXOF := make([]byte, len(s1))
+		if _, err := io.ReadFull(h.XOF(), postXOF); err != nil {
+			t.Fatalf("post-Write XOF failed: %v", err)
+		}
+		if !bytes.Equal(s1, postXOF) {
+			t.Fatal("post-Write Sum vs XOF mismatch after UnmarshalBinary")
 		}
 	})
 }

@@ -277,6 +277,10 @@ func (h *Hasher) ReadFrom(r io.Reader) (int64, error) {
 	fullReads := 0
 	for {
 		n, err := r.Read(buf[fill:])
+		if n < 0 {
+			putStagingBuf(b256, b1M, b4M)
+			panic("blake3: reader returned negative count from Read")
+		}
 		if n > 0 {
 			fill += n
 			total += int64(n)
@@ -351,10 +355,14 @@ func writeRootOutputLarge(dst []byte, root core.Node, maxThreads int32) {
 func (h *Hasher) Sum(b []byte) (sum []byte) {
 	// We need to append h.Size() bytes to b. Reuse b's capacity if possible;
 	// otherwise, allocate a new slice.
-	if total := len(b) + h.Size(); cap(b) >= total {
+	size := h.Size()
+	if size < 0 {
+		panic("blake3: negative output size")
+	}
+	if total := len(b) + size; total >= len(b) && cap(b) >= total {
 		sum = b[:total]
 	} else {
-		sum = make([]byte, total)
+		sum = make([]byte, len(b)+size)
 		copy(sum, b)
 	}
 	writeRootOutput(sum[len(b):], h.rootNode(), h.maxThreads)
@@ -392,6 +400,9 @@ func (h *Hasher) XOF() *OutputReader {
 }
 
 func newHasher(key [8]uint32, flags uint32, size int) *Hasher {
+	if size < 0 {
+		panic("blake3: negative output size")
+	}
 	return &Hasher{
 		tree: core.TreeStack{Key: key, Flags: flags},
 		size: size,
@@ -403,6 +414,9 @@ func newHasher(key [8]uint32, flags uint32, size int) *Hasher {
 func New(size int, key []byte) *Hasher {
 	if key == nil {
 		return newHasher(core.IV, 0, size)
+	}
+	if len(key) != 32 {
+		panic("blake3: invalid key length")
 	}
 	return newHasher(core.BytesToCV(key), core.FlagKeyedHash, size)
 }
@@ -690,11 +704,12 @@ func compressBlocksAuto(dst []byte, n *core.Node, maxThreads int32) {
 }
 
 type xofParallelWork struct {
-	next atomic.Uint64
-	_    [7]uint64 // isolate next on its own 64-byte cache line
-	wg   sync.WaitGroup
-	dst  []byte
-	node core.Node
+	next     atomic.Uint64
+	_        [7]uint64 // isolate next on its own 64-byte cache line
+	wg       sync.WaitGroup
+	dst      []byte
+	node     core.Node
+	numSlabs int
 }
 
 var xofWorkPool = sync.Pool{
@@ -725,10 +740,10 @@ func (w *xofParallelWork) loop() {
 	total := len(w.dst)
 	for {
 		idx := int(w.next.Add(1) - 1)
-		off := idx * slabBytes
-		if off >= total {
+		if idx >= w.numSlabs {
 			return
 		}
+		off := idx * slabBytes
 		end := min(off+slabBytes, total)
 		sub := w.node
 		sub.Counter += uint64(off / core.BlockSize)
@@ -738,10 +753,11 @@ func (w *xofParallelWork) loop() {
 
 func compressBlocksParallel(p []byte, n core.Node, workers int) {
 	const slabBytes = xofMinBufsPerWorker * core.MaxSIMD * core.BlockSize // 64 KiB
-	numSlabs := (len(p) + slabBytes - 1) / slabBytes
+	numSlabs := (len(p)-1)/slabBytes + 1
 	w := xofWorkPool.Get().(*xofParallelWork)
 	w.dst = p
 	w.node = n
+	w.numSlabs = numSlabs
 	if numSlabs <= workers {
 		w.wg.Add(numSlabs - 1)
 		for i := range numSlabs - 1 {
@@ -777,10 +793,16 @@ func (or *OutputReader) Seek(offset int64, whence int) (int64, error) {
 			}
 			off -= uint64(-offset)
 		} else {
+			if uint64(offset) > math.MaxUint64-off {
+				return 0, errors.New("seek position overflows stream length")
+			}
 			off += uint64(offset)
 		}
 	case io.SeekEnd:
-		off = uint64(offset) - 1
+		if offset > 0 {
+			return 0, errors.New("seek position overflows stream length")
+		}
+		off = math.MaxUint64 - uint64(-offset)
 	default:
 		panic("invalid whence")
 	}

@@ -59,8 +59,15 @@ func (h *Hasher) AppendBinary(b []byte) ([]byte, error) {
 	if h.tree.Counter%core.MaxSIMD != 0 || h.tree.Counter >= (1<<54) {
 		return nil, errInvalidState
 	}
-	if h.buflen < 0 || h.buflen >= simdBufSize || (h.haveLast && h.buflen != 0) {
+	if h.buflen < 0 || h.buflen >= simdBufSize {
 		return nil, errInvalidState
+	}
+	if h.haveLast {
+		if h.buflen != 0 || h.tree.Counter >= (1<<54)-core.MaxSIMD ||
+			h.last.CV != h.tree.Key || h.last.Counter != 0 ||
+			h.last.BlockLen != core.BlockSize || h.last.Flags != h.tree.Flags|core.FlagParent {
+			return nil, errInvalidState
+		}
 	}
 
 	stackEntries := bits.OnesCount64(h.tree.Counter)
@@ -151,7 +158,7 @@ func (h *Hasher) UnmarshalBinary(data []byte) error {
 		return errInvalidState
 	}
 	haveLast := haveLastByte == 1
-	if buflen >= simdBufSize || (haveLast && buflen != 0) {
+	if buflen >= simdBufSize || (haveLast && (buflen != 0 || counter >= (1<<54)-core.MaxSIMD)) {
 		return errInvalidState
 	}
 
@@ -187,9 +194,7 @@ func (h *Hasher) UnmarshalBinary(data []byte) error {
 		last.Flags = binary.LittleEndian.Uint32(data[pos : pos+4])
 		pos += 4
 
-		const allowedLastFlags = core.FlagChunkStart | core.FlagChunkEnd | core.FlagParent | core.FlagKeyedHash | core.FlagDeriveKeyMaterial
-		const modeFlagsMask = core.FlagKeyedHash | core.FlagDeriveKeyMaterial
-		if last.BlockLen > core.BlockSize || last.Flags&^allowedLastFlags != 0 || (last.Flags&modeFlagsMask) != flags {
+		if last.CV != key || last.Counter != 0 || last.BlockLen != core.BlockSize || last.Flags != flags|core.FlagParent {
 			return errInvalidState
 		}
 	}
