@@ -1,0 +1,18 @@
+# Build and benchmark artifacts
+dist/
+.cache/
+*.test
+*.out
+*.prof
+coverage.*
+
+# Astro Starlight documentation build & dependencies
+node_modules/
+docs/.astro/
+docs/dist/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*~

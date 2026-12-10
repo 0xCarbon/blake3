@@ -1,0 +1,42 @@
+name: Performance or Platform Enablement
+description: Propose a measured performance improvement or OS/architecture/ISA enablement.
+labels: ["performance", "platform"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Performance improvements and platform/ISA enablement are first-class
+        contributions. Please provide reproducible environment details and
+        interleaved A/B benchmark evidence (`make bench-ab`) where applicable.
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Performance improvement (SIMD / scalar / allocation / parallelism)
+        - Platform or architecture enablement (OS / GOARCH / ISA / WASM)
+        - Cross-compilation or CI portability
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (Go Version, CPU, OS/Arch, GOEXPERIMENT)
+      placeholder: "go1.27.5, linux/arm64 (Cortex-X925), GOEXPERIMENT=simd"
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem and Proposed Change
+      description: Describe the bottleneck, target platform, or ISA capability and how the change addresses it while preserving pure-Go (`CGO_ENABLED=0`), zero-unsafe, and SIMD/scalar parity.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Benchmark Evidence or Target Verification Details
+      description: Include exact commands (`make bench-ab`, `benchstat`), raw benchmark output at public entry points, or target toolchain/runtime details.
+      render: shell
+    validations:
+      required: true

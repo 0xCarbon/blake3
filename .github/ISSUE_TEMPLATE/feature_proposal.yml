@@ -1,0 +1,56 @@
+name: Feature Proposal
+description: Propose a new feature or exported API addition (requires explicit maintainer approval before coding).
+labels: ["proposal", "needs-approval"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Read Before Submitting: New Features Are "Free as in Puppy"
+
+        Bug fixes, conformance tests, measured performance improvements,
+        documentation, and platform enablement are always welcome. **New
+        features and additions to the exported API require extensive
+        justification and explicit maintainer approval before any code is
+        written.**
+
+        Following SQLite's "free as in puppy" principle, every new feature
+        creates a permanent obligation to maintain, document, optimize, secure,
+        and test that surface across every OS, architecture, and build profile
+        (`GOEXPERIMENT=simd` and scalar) for the lifetime of the project.
+        Unsolicited feature pull requests without prior approval on an issue
+        like this may be closed without review.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What concrete problem does this solve, and who is affected?
+    validations:
+      required: true
+  - type: textarea
+    id: why_in_library
+    attributes:
+      label: Why This Cannot Live Outside the Library
+      description: Explain why callers cannot implement this cleanly on top of the existing `blake3`, `bao`, `lthash`, or exported `core/` APIs without expanding the library's public surface.
+    validations:
+      required: true
+  - type: textarea
+    id: maintenance_cost
+    attributes:
+      label: Long-Term API and Maintenance Cost Analysis
+      description: Describe the proposed exported types/functions, edge cases, backward-compatibility commitment, test/fuzz matrix burden, and ongoing maintenance cost.
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Dependency, Security, and SIMD/Scalar Parity Impact
+      description: Confirm impact on zero external dependencies, pure Go (`CGO_ENABLED=0`, zero `unsafe`/cgo/assembly), minimal TCB, clean acyclic package layering, and bit-identical SIMD vs. scalar parity.
+    validations:
+      required: true
+  - type: checkboxes
+    id: acknowledgement
+    attributes:
+      label: Process Acknowledgement
+      options:
+        - label: I understand that explicit maintainer approval on this issue is required before opening a pull request.
+          required: true

@@ -1,0 +1,18 @@
+{
+  "name": "blake3-workspace",
+  "private": true,
+  "workspaces": [
+    "docs"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "overrides": {
+    "astro": "7.4.14"
+  },
+  "scripts": {
+    "dev": "npm run dev --workspace @0xcarbon/blake3-docs",
+    "check": "npm run check --workspace @0xcarbon/blake3-docs",
+    "build": "npm run build --workspace @0xcarbon/blake3-docs && node tools/docs/build.mjs && node tools/docs/check.mjs"
+  }
+}

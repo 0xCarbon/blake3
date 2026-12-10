@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: Apache-2.0 OR MIT */
+/* Brand tokens consumed by tools/docs/shared.css. */
+:root {
+  --n-h: 155;
+  --p-h: 45;
+  --sl-color-accent-low: #0f3a2a;
+  --sl-color-accent: #3dbb85;
+  --sl-color-accent-high: #a6efc9;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #dcefe3;
+  --sl-color-accent: #0e6a46;
+  --sl-color-accent-high: #0b4a32;
+}
