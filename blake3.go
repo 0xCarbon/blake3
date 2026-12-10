@@ -354,29 +354,7 @@ func writeRootOutputLarge(dst []byte, root guts.Node, maxThreads int32) {
 		}
 		root.Counter = uint64(full / guts.BlockSize)
 	}
-	if len(dst) <= guts.BlockSize {
-		var blk [guts.BlockSize]byte
-		guts.Sum512NodeInto(&blk, &root)
-		copy(dst, blk[:])
-		return
-	}
-	if len(dst) <= 2*guts.BlockSize {
-		var blk [guts.BlockSize]byte
-		guts.Sum512NodeInto(&blk, &root)
-		copy(dst[:guts.BlockSize], blk[:])
-		root.Counter++
-		guts.Sum512NodeInto(&blk, &root)
-		copy(dst[guts.BlockSize:], blk[:])
-		return
-	}
-	writeRootOutputTail(dst, root)
-}
-
-//go:noinline
-func writeRootOutputTail(dst []byte, root guts.Node) {
-	var buf [guts.MaxSIMD * guts.BlockSize]byte
-	guts.CompressBlocks(&buf, root)
-	copy(dst, buf[:])
+	guts.CompressBlocksN(dst, &root)
 }
 
 // Sum implements hash.Hash.
@@ -439,25 +417,7 @@ func New(size int, key []byte) *Hasher {
 	return newHasher(guts.BytesToCV(key), guts.FlagKeyedHash, size)
 }
 
-// Sum256 returns the unkeyed BLAKE3 hash of b, truncated to 256 bits.
-func Sum256(b []byte) (out [32]byte) {
-	if len(b) <= guts.BlockSize {
-		guts.Sum256BlockInto(&out, b)
-		return out
-	}
-	if len(b) <= guts.ChunkSize {
-		guts.Sum256ChunkInto(&out, b)
-		return out
-	}
-	if len(b) <= simdBufSize {
-		return guts.Sum256Slice(b)
-	}
-	n := guts.CompressRoot(b, &guts.IV, 0, 0)
-	return guts.Sum256Node(&n)
-}
-
-// Sum256Into writes the unkeyed 256-bit BLAKE3 hash of b directly into out.
-func Sum256Into(out *[32]byte, b []byte) {
+func sum256Into(out *[32]byte, b []byte, maxThreads int) {
 	if len(b) <= guts.BlockSize {
 		guts.Sum256BlockInto(out, b)
 		return
@@ -470,27 +430,27 @@ func Sum256Into(out *[32]byte, b []byte) {
 		*out = guts.Sum256Slice(b)
 		return
 	}
-	n := guts.CompressRoot(b, &guts.IV, 0, 0)
+	n := guts.CompressRoot(b, &guts.IV, 0, maxThreads)
 	*out = guts.Sum256Node(&n)
+}
+
+// Sum256 returns the unkeyed BLAKE3 hash of b, truncated to 256 bits.
+func Sum256(b []byte) (out [32]byte) {
+	sum256Into(&out, b, 0)
+	return out
+}
+
+// Sum256Into writes the unkeyed 256-bit BLAKE3 hash of b directly into out.
+func Sum256Into(out *[32]byte, b []byte) {
+	sum256Into(out, b, 0)
 }
 
 // Sum256Threads returns the unkeyed 256-bit BLAKE3 hash of b, capping parallel
 // worker goroutines to maxThreads (<= 0 uses runtime.GOMAXPROCS(0); 1 runs
 // strictly serially with zero heap allocations).
 func Sum256Threads(b []byte, maxThreads int) (out [32]byte) {
-	if len(b) <= guts.BlockSize {
-		guts.Sum256BlockInto(&out, b)
-		return out
-	}
-	if len(b) <= guts.ChunkSize {
-		guts.Sum256ChunkInto(&out, b)
-		return out
-	}
-	if len(b) <= simdBufSize {
-		return guts.Sum256Slice(b)
-	}
-	n := guts.CompressRoot(b, &guts.IV, 0, maxThreads)
-	return guts.Sum256Node(&n)
+	sum256Into(&out, b, maxThreads)
+	return out
 }
 
 // Sum256String returns the unkeyed 256-bit BLAKE3 hash of s without unsafe
@@ -585,48 +545,18 @@ func Sum512Threads(b []byte, maxThreads int) (out [64]byte) {
 
 // KeyedSum256 returns the 256-bit BLAKE3 keyed hash (MAC) of b under the
 // 32-byte key with zero heap allocations for inputs under 128 KiB.
-func KeyedSum256(key *[32]byte, b []byte) [32]byte {
+func KeyedSum256(key *[32]byte, b []byte) (out [32]byte) {
 	keyCV := guts.BytesToCV(key[:])
-	if len(b) <= guts.BlockSize {
-		block := guts.PadBlock(b)
-		return guts.CVToBytes(guts.CompressCV(&keyCV, &block, 0, uint32(len(b)), guts.FlagChunkStart|guts.FlagChunkEnd|guts.FlagRoot|guts.FlagKeyedHash))
-	}
-	n := guts.CompressRoot(b, &keyCV, guts.FlagKeyedHash, 0)
-	return guts.Sum256Node(&n)
+	sum256CVInto(&out, &keyCV, b, guts.FlagKeyedHash, 0)
+	return out
 }
 
 // KeyedSum512 returns the 512-bit BLAKE3 keyed hash (MAC) of b under the
 // 32-byte key with zero heap allocations for inputs under 128 KiB.
 func KeyedSum512(key *[32]byte, b []byte) (out [64]byte) {
 	keyCV := guts.BytesToCV(key[:])
-	if len(b) <= guts.BlockSize {
-		block := guts.PadBlock(b)
-		var words [16]uint32
-		guts.Compress(&words, &keyCV, &block, 0, uint32(len(b)), guts.FlagChunkStart|guts.FlagChunkEnd|guts.FlagRoot|guts.FlagKeyedHash)
-		return guts.WordsToBytes(words)
-	}
-	n := guts.CompressRoot(b, &keyCV, guts.FlagKeyedHash, 0)
-	guts.Sum512NodeInto(&out, &n)
+	sum512CVInto(&out, &keyCV, b, guts.FlagKeyedHash, 0)
 	return out
-}
-
-func deriveContextCV(ctx string) [8]uint32 {
-	if len(ctx) <= guts.BlockSize {
-		var buf [guts.BlockSize]byte
-		copy(buf[:], ctx)
-		block := guts.PadBlock(buf[:])
-		return guts.CompressCV(&guts.IV, &block, 0, uint32(len(ctx)), guts.FlagChunkStart|guts.FlagChunkEnd|guts.FlagRoot|guts.FlagDeriveKeyContext)
-	}
-	ts := guts.TreeStack{Key: guts.IV, Flags: guts.FlagDeriveKeyContext}
-	var chunk [guts.ChunkSize]byte
-	for len(ctx) > guts.ChunkSize {
-		copy(chunk[:], ctx[:guts.ChunkSize])
-		cv := guts.ChainingValue(guts.CompressChunk(chunk[:], &ts.Key, ts.Counter, ts.Flags))
-		ts.PushSubtree(cv, 0)
-		ctx = ctx[guts.ChunkSize:]
-	}
-	n := copy(chunk[:], ctx)
-	return guts.ChainingValue(ts.Finalize(guts.CompressChunk(chunk[:n], &ts.Key, ts.Counter, ts.Flags)))
 }
 
 // DeriveKey derives a subkey from ctx and srcKey. ctx should be hardcoded,
@@ -640,13 +570,14 @@ func deriveContextCV(ctx string) [8]uint32 {
 //
 // The purpose of these requirements is to ensure that an attacker cannot trick
 // two different applications into using the same context string.
+//
+// When deriving many subkeys under the same context, prefer [NewKeyDeriver]
+// to precompute the context chaining value once.
 func DeriveKey(subKey []byte, ctx string, srcKey []byte) {
 	if len(subKey) == 0 {
 		return
 	}
-	ctxCV := deriveContextCV(ctx)
-	root := guts.CompressRoot(srcKey, &ctxCV, guts.FlagDeriveKeyMaterial, 0)
-	writeRootOutput(subKey, root, 0)
+	NewKeyDeriver(ctx).Derive(subKey, srcKey)
 }
 
 // An OutputReader produces a seekable stream of 2^64 - 1 pseudorandom output

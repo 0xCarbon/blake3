@@ -136,3 +136,28 @@ func ExampleHasher_InitXOF() {
 	// Output:
 	// d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24
 }
+
+func ExampleKeyDeriver() {
+	// Precompute the context CV once and reuse across many per-chunk derivations.
+	kd := blake3.NewKeyDeriver("example.com 2026-01-01 00:00:00 chunk-aead v1")
+	masterKey := []byte("high-entropy-master-key-material")
+	chunkID := []byte{0, 0, 0, 0, 0, 0, 0, 1}
+
+	// Single-shot 32-byte key derivation.
+	key32 := kd.Derive32(masterKey)
+
+	// Multi-part derivation without allocating a concatenated buffer.
+	var keyAndNonce [44]byte
+	kd.DeriveParts(keyAndNonce[:], masterKey, chunkID)
+
+	// Streaming Hasher in derive-key mode matches DeriveParts bit-for-bit.
+	h := kd.NewHasher(len(keyAndNonce))
+	_, _ = h.Write(masterKey)
+	_, _ = h.Write(chunkID)
+
+	fmt.Println("key32 non-zero:", key32 != [32]byte{})
+	fmt.Println("streaming matches DeriveParts:", hex.EncodeToString(h.Sum(nil)) == hex.EncodeToString(keyAndNonce[:]))
+	// Output:
+	// key32 non-zero: true
+	// streaming matches DeriveParts: true
+}

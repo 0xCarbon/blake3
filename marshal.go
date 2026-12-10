@@ -50,7 +50,7 @@ func (h *Hasher) AppendBinary(b []byte) ([]byte, error) {
 	if h.size < 0 || uint64(h.size) > math.MaxUint32 {
 		return nil, errInvalidState
 	}
-	if h.tree.Flags != 0 && h.tree.Flags != guts.FlagKeyedHash {
+	if h.tree.Flags != 0 && h.tree.Flags != guts.FlagKeyedHash && h.tree.Flags != guts.FlagDeriveKeyMaterial {
 		return nil, errInvalidState
 	}
 	if h.tree.Flags == 0 && h.tree.Key != guts.IV {
@@ -130,7 +130,7 @@ func (h *Hasher) UnmarshalBinary(data []byte) error {
 	}
 
 	flags := binary.LittleEndian.Uint32(data[4:8])
-	if flags != 0 && flags != guts.FlagKeyedHash {
+	if flags != 0 && flags != guts.FlagKeyedHash && flags != guts.FlagDeriveKeyMaterial {
 		return errInvalidState
 	}
 	sizeU32 := binary.LittleEndian.Uint32(data[8:12])
@@ -187,8 +187,9 @@ func (h *Hasher) UnmarshalBinary(data []byte) error {
 		last.Flags = binary.LittleEndian.Uint32(data[pos : pos+4])
 		pos += 4
 
-		const allowedLastFlags = guts.FlagChunkStart | guts.FlagChunkEnd | guts.FlagParent | guts.FlagKeyedHash
-		if last.BlockLen > guts.BlockSize || last.Flags&^allowedLastFlags != 0 || (last.Flags&guts.FlagKeyedHash) != flags {
+		const allowedLastFlags = guts.FlagChunkStart | guts.FlagChunkEnd | guts.FlagParent | guts.FlagKeyedHash | guts.FlagDeriveKeyMaterial
+		const modeFlagsMask = guts.FlagKeyedHash | guts.FlagDeriveKeyMaterial
+		if last.BlockLen > guts.BlockSize || last.Flags&^allowedLastFlags != 0 || (last.Flags&modeFlagsMask) != flags {
 			return errInvalidState
 		}
 	}

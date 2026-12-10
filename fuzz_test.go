@@ -128,6 +128,39 @@ func FuzzSumAndStreaming(f *testing.F) {
 		if a != b {
 			t.Fatalf("InitXOF vs XOF mismatch at offset %d", seekOff)
 		}
+
+		// Verify KeyDeriver parity across Derive, Derive32, DeriveParts, NewHasher, Clone, and MarshalBinary.
+		const dkCtx = "fuzz derive key context v1"
+		kd := blake3.NewKeyDeriver(dkCtx)
+		var wantDK32 [32]byte
+		blake3.DeriveKey(wantDK32[:], dkCtx, data)
+		if gotDK32 := kd.Derive32(data); gotDK32 != wantDK32 {
+			t.Fatalf("KeyDeriver.Derive32(len=%d) mismatch", len(data))
+		}
+		var wantDK96 [96]byte
+		var gotDK96 [96]byte
+		var gotParts96 [96]byte
+		blake3.DeriveKey(wantDK96[:], dkCtx, data)
+		kd.Derive(gotDK96[:], data)
+		kd.DeriveParts(gotParts96[:], data[:p1], data[p1:p2], data[p2:])
+		if gotDK96 != wantDK96 || gotParts96 != wantDK96 {
+			t.Fatalf("KeyDeriver.Derive/DeriveParts(len=%d) mismatch", len(data))
+		}
+		dh := kd.NewHasher(96)
+		_, _ = dh.Write(data[:p1])
+		dState, err := dh.MarshalBinary()
+		if err != nil {
+			t.Fatalf("KeyDeriver.NewHasher.MarshalBinary: %v", err)
+		}
+		var dRestored blake3.Hasher
+		if err := dRestored.UnmarshalBinary(dState); err != nil {
+			t.Fatalf("KeyDeriver.NewHasher.UnmarshalBinary: %v", err)
+		}
+		_, _ = dh.Write(data[p1:])
+		_, _ = dRestored.Write(data[p1:])
+		if !bytes.Equal(dh.Sum(nil), wantDK96[:]) || !bytes.Equal(dRestored.Sum(nil), wantDK96[:]) {
+			t.Fatalf("KeyDeriver.NewHasher round-trip mismatch (len=%d)", len(data))
+		}
 	})
 }
 
@@ -149,6 +182,16 @@ func FuzzHasherUnmarshalBinary(f *testing.F) {
 	addState(nil, 16384)
 	addState(nil, 33000)
 	addState(key[:], 16384)
+	kd := blake3.NewKeyDeriver("fuzz marshal derive context v1")
+	for _, n := range []int{0, 37, 16384, 33000} {
+		dh := kd.NewHasher(32)
+		if n > 0 {
+			_, _ = dh.Write(bytes.Repeat([]byte{0x24}, n))
+		}
+		if raw, err := dh.MarshalBinary(); err == nil {
+			f.Add(raw, []byte("tail"))
+		}
+	}
 	f.Add([]byte("b3h\x01"), []byte{})
 	f.Add([]byte("bad!"), []byte("x"))
 

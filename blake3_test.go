@@ -2,6 +2,7 @@ package blake3_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/0xCarbon/blake3"
@@ -1598,4 +1600,402 @@ func TestWave2ZeroAllocs(t *testing.T) {
 	}
 
 	_ = out32
+}
+
+func TestKeyDeriverParityAndConcurrency(t *testing.T) {
+	contexts := []string{
+		"",
+		"short ctx",
+		string(testInput[:64]),
+		string(testInput[:65]),
+		"BLAKE3 2019-12-27 16:29:52 test vectors context",
+		string(testInput[:1024]),
+		string(testInput[:1025]),
+		string(testInput[:20000]),
+	}
+	inLens := []int{0, 1, 32, 63, 64, 65, 1023, 1024, 1025, 16383, 16384, 16385, 32768, 65536, 200000}
+	outLens := []int{0, 1, 16, 32, 48, 64, 80, 96, 128, 256, 1024, 2048, 4096}
+
+	for ci, ctx := range contexts {
+		kd := blake3.NewKeyDeriver(ctx)
+		for _, inLen := range inLens {
+			in := testInput[:inLen]
+			var want32 [32]byte
+			blake3.DeriveKey(want32[:], ctx, in)
+			if got32 := kd.Derive32(in); got32 != want32 {
+				t.Fatalf("ctx[%d] inLen=%d: Derive32 mismatch", ci, inLen)
+			}
+
+			// Verify streaming NewHasher against DeriveKey.
+			h := kd.NewHasher(64)
+			if inLen > 0 {
+				mid := inLen / 3
+				_, _ = h.Write(in[:mid])
+				_, _ = h.Write(in[mid:])
+			}
+			var want64 [64]byte
+			blake3.DeriveKey(want64[:], ctx, in)
+			if got := h.Sum(nil); !bytes.Equal(got, want64[:]) {
+				t.Fatalf("ctx[%d] inLen=%d: NewHasher(64) mismatch", ci, inLen)
+			}
+		}
+
+		// Verify all output lengths including small XOF (CompressBlocksN) and large XOF.
+		for _, inLen := range []int{0, 32, 64, 65, 1024, 16384, 200000} {
+			in := testInput[:inLen]
+			for _, outLen := range outLens {
+				want := make([]byte, outLen)
+				got := make([]byte, outLen)
+				blake3.DeriveKey(want, ctx, in)
+				kd.Derive(got, in)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("ctx[%d] inLen=%d outLen=%d: Derive mismatch", ci, inLen, outLen)
+				}
+
+				// DeriveParts with varied splits (empty parts, odd boundaries).
+				var parts [][]byte
+				switch {
+				case inLen == 0:
+					parts = [][]byte{nil, {}}
+				case inLen <= 64:
+					parts = [][]byte{nil, in[:inLen/2], {}, in[inLen/2:]}
+				case inLen <= 1024:
+					parts = [][]byte{in[:17], {}, in[17 : inLen/2], in[inLen/2:]}
+				default:
+					parts = [][]byte{in[:500], in[500:1024], nil, in[1024:16384], in[16384:]}
+				}
+				gotParts := make([]byte, outLen)
+				kd.DeriveParts(gotParts, parts...)
+				if !bytes.Equal(gotParts, want) {
+					t.Fatalf("ctx[%d] inLen=%d outLen=%d: DeriveParts mismatch", ci, inLen, outLen)
+				}
+
+				if outLen == 4096 {
+					hs := kd.NewHasher(outLen)
+					for _, p := range parts {
+						_, _ = hs.Write(p)
+					}
+					if !bytes.Equal(hs.Sum(nil), want) {
+						t.Fatalf("ctx[%d] inLen=%d outLen=%d: NewHasher(4096) mismatch", ci, inLen, outLen)
+					}
+				}
+			}
+		}
+	}
+
+	// DeriveParts edge cases: 0 parts, 1 part, exact 16 KiB boundary + trailing empty parts, 131072 B output.
+	kd := blake3.NewKeyDeriver("derive-parts-edge-cases")
+	edgePartSets := [][][]byte{
+		nil,
+		{testInput[:32]},
+		{testInput[:64]},
+		{testInput[:16384]},
+		{testInput[:16384], nil, {}},
+		{testInput[:5000], testInput[5000:16384], nil},
+		{testInput[:5000], testInput[5000:16384], testInput[16384:16385]},
+		{testInput[:32768], nil, {}},
+		{testInput[:32768], testInput[32768:65536]},
+		{testInput[:10000], testInput[10000:30000], testInput[30000:50000], testInput[50000:65536]},
+		{testInput[:200000]},
+		{testInput[:500], testInput[500:150000], testInput[150000:200000]},
+	}
+	for i, parts := range edgePartSets {
+		joined := bytes.Join(parts, nil)
+		for _, outLen := range []int{0, 1, 32, 64, 96, 128, 1024, 131072} {
+			want := make([]byte, outLen)
+			got := make([]byte, outLen)
+			blake3.DeriveKey(want, "derive-parts-edge-cases", joined)
+			kd.DeriveParts(got, parts...)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("edgePartSets[%d] outLen=%d mismatch", i, outLen)
+			}
+		}
+	}
+
+	// Lock-free concurrent use of a shared KeyDeriver value.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var ctr [8]byte
+			var got [96]byte
+			var want [96]byte
+			for i := range 200 {
+				binary.LittleEndian.PutUint64(ctr[:], uint64(id*1000+i))
+				kd.DeriveParts(got[:], testInput[:32], ctr[:])
+				joined := append(append([]byte(nil), testInput[:32]...), ctr[:]...)
+				blake3.DeriveKey(want[:], "derive-parts-edge-cases", joined)
+				if got != want {
+					t.Errorf("concurrent DeriveParts mismatch g=%d i=%d", id, i)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestKeyDeriverHasherCloneAndMarshal(t *testing.T) {
+	const ctx = "example.com 2026-01-01 00:00:00 marshal derive-key v1"
+	kd := blake3.NewKeyDeriver(ctx)
+	prefixes := []int{0, 1, 37, 64, 512, 1024, 5000, 16384, 16385, 32768, 200000}
+	suffix := testInput[1234:37890]
+
+	for _, digestSize := range []int{0, 16, 32, 64, 96, 128} {
+		for _, plen := range prefixes {
+			h := kd.NewHasher(digestSize)
+			_, _ = h.Write(testInput[:plen])
+
+			cl, err := h.Clone()
+			if err != nil {
+				t.Fatalf("Clone(size=%d, plen=%d): %v", digestSize, plen, err)
+			}
+			raw, err := h.MarshalBinary()
+			if err != nil {
+				t.Fatalf("MarshalBinary(size=%d, plen=%d): %v", digestSize, plen, err)
+			}
+			appended, err := h.AppendBinary([]byte("pfx:"))
+			if err != nil {
+				t.Fatalf("AppendBinary(size=%d, plen=%d): %v", digestSize, plen, err)
+			}
+			if string(appended[:4]) != "pfx:" || !bytes.Equal(appended[4:], raw) {
+				t.Fatalf("AppendBinary payload mismatch (size=%d, plen=%d)", digestSize, plen)
+			}
+
+			var restored blake3.Hasher
+			if err := restored.UnmarshalBinary(raw); err != nil {
+				t.Fatalf("UnmarshalBinary(size=%d, plen=%d): %v", digestSize, plen, err)
+			}
+			if restored.Size() != digestSize {
+				t.Fatalf("restored.Size()=%d, want %d", restored.Size(), digestSize)
+			}
+
+			// Verify pre-suffix digest matches DeriveKey.
+			wantPrefix := make([]byte, digestSize)
+			blake3.DeriveKey(wantPrefix, ctx, testInput[:plen])
+			if !bytes.Equal(restored.Sum(nil), wantPrefix) {
+				t.Fatalf("pre-suffix digest mismatch (size=%d, plen=%d)", digestSize, plen)
+			}
+
+			// Verify continued writes on original, clone, and restored all match DeriveKey.
+			_, _ = h.Write(suffix)
+			_, _ = cl.Write(suffix)
+			_, _ = restored.Write(suffix)
+			joined := append(append([]byte(nil), testInput[:plen]...), suffix...)
+			wantFull := make([]byte, digestSize)
+			blake3.DeriveKey(wantFull, ctx, joined)
+
+			if !bytes.Equal(h.Sum(nil), wantFull) || !bytes.Equal(cl.Sum(nil), wantFull) || !bytes.Equal(restored.Sum(nil), wantFull) {
+				t.Fatalf("post-suffix digest mismatch (size=%d, plen=%d)", digestSize, plen)
+			}
+		}
+	}
+
+	// Negative validation: mismatched FlagDeriveKeyMaterial / FlagKeyedHash / FlagDeriveKeyContext must fail.
+	base := kd.NewHasher(32)
+	_, _ = base.Write([]byte("keep intact"))
+	baseSum := base.Sum(nil)
+
+	boundaryDerive := kd.NewHasher(32)
+	_, _ = boundaryDerive.Write(testInput[:16384])
+	validDeriveLast, err := boundaryDerive.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundaryUnkeyed := blake3.New(32, nil)
+	_, _ = boundaryUnkeyed.Write(testInput[:16384])
+	validUnkeyedLast, err := boundaryUnkeyed.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundaryKeyed := blake3.New(32, []byte(testVectors.Key))
+	_, _ = boundaryKeyed.Write(testInput[:16384])
+	validKeyedLast, err := boundaryKeyed.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mutate := func(src []byte, fn func(b []byte) []byte) []byte {
+		cp := append([]byte(nil), src...)
+		return fn(cp)
+	}
+	badInputs := [][]byte{
+		mutate(validDeriveLast, func(b []byte) []byte { b[4] = guts.FlagDeriveKeyContext; return b }),                       // invalid header flag
+		mutate(validDeriveLast, func(b []byte) []byte { b[4] = guts.FlagKeyedHash | guts.FlagDeriveKeyMaterial; return b }), // combined mode flags
+		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] &^= guts.FlagDeriveKeyMaterial; return b }),               // missing derive flag on last
+		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] |= guts.FlagKeyedHash; return b }),                        // extra keyed flag on last
+		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] |= guts.FlagRoot; return b }),                             // FlagRoot on last
+		mutate(validUnkeyedLast, func(b []byte) []byte { b[56+108] |= guts.FlagDeriveKeyMaterial; return b }),               // derive flag on unkeyed last
+		mutate(validKeyedLast, func(b []byte) []byte { b[56+108] |= guts.FlagDeriveKeyMaterial; return b }),                 // derive flag on keyed last
+	}
+	for i, bad := range badInputs {
+		if err := base.UnmarshalBinary(bad); err == nil {
+			t.Fatalf("badDeriveInput[%d]: expected error, got nil", i)
+		}
+		if !bytes.Equal(base.Sum(nil), baseSum) {
+			t.Fatalf("badDeriveInput[%d]: receiver was mutated on error", i)
+		}
+	}
+}
+
+func TestWave3KeyDeriverZeroAllocs(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("skipping alloc assertions in short or race mode")
+	}
+	const shortCtx = "example.com 2026-01-01 00:00:00 chunk-key v1"
+	longCtx := string(testInput[:2000])
+	in32 := testInput[:32]
+	in64 := testInput[:64]
+	in1K := testInput[:1024]
+	in64K := testInput[:65536]
+
+	var kd blake3.KeyDeriver
+	var out32 [32]byte
+	var out64 [64]byte
+	var out96 [96]byte
+	var out256 [256]byte
+	var out2048 [2048]byte
+
+	if n := testing.AllocsPerRun(20, func() { kd = blake3.NewKeyDeriver(shortCtx) }); n != 0 {
+		t.Fatalf("NewKeyDeriver(short): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(20, func() { kd = blake3.NewKeyDeriver(longCtx) }); n != 0 {
+		t.Fatalf("NewKeyDeriver(long): got %v allocs/op, want 0", n)
+	}
+	kd = blake3.NewKeyDeriver(shortCtx)
+
+	for name, in := range map[string][]byte{"32B": in32, "64B": in64, "1KiB": in1K, "64KiB": in64K} {
+		if n := testing.AllocsPerRun(20, func() { out32 = kd.Derive32(in) }); n != 0 {
+			t.Fatalf("KeyDeriver.Derive32(%s): got %v allocs/op, want 0", name, n)
+		}
+		if n := testing.AllocsPerRun(20, func() { kd.Derive(out32[:], in) }); n != 0 {
+			t.Fatalf("KeyDeriver.Derive(32B, %s): got %v allocs/op, want 0", name, n)
+		}
+		if n := testing.AllocsPerRun(20, func() { kd.Derive(out64[:], in) }); n != 0 {
+			t.Fatalf("KeyDeriver.Derive(64B, %s): got %v allocs/op, want 0", name, n)
+		}
+		if n := testing.AllocsPerRun(20, func() { kd.Derive(out96[:], in) }); n != 0 {
+			t.Fatalf("KeyDeriver.Derive(96B, %s): got %v allocs/op, want 0", name, n)
+		}
+		if n := testing.AllocsPerRun(20, func() { kd.Derive(out256[:], in) }); n != 0 {
+			t.Fatalf("KeyDeriver.Derive(256B, %s): got %v allocs/op, want 0", name, n)
+		}
+		if n := testing.AllocsPerRun(20, func() { kd.Derive(out2048[:], in) }); n != 0 {
+			t.Fatalf("KeyDeriver.Derive(2048B, %s): got %v allocs/op, want 0", name, n)
+		}
+	}
+
+	// DeriveParts with stack-allocated counter slice (verifies parts does not escape!).
+	if n := testing.AllocsPerRun(20, func() {
+		var ctr [8]byte
+		binary.LittleEndian.PutUint64(ctr[:], 42)
+		kd.DeriveParts(out96[:], in32, ctr[:])
+	}); n != 0 {
+		t.Fatalf("KeyDeriver.DeriveParts(<=64B, stack ctr, 96B out): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(20, func() {
+		var ctr [8]byte
+		kd.DeriveParts(out32[:], in1K[:500], ctr[:], in1K[500:1000])
+	}); n != 0 {
+		t.Fatalf("KeyDeriver.DeriveParts(<=1KiB): got %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(20, func() {
+		kd.DeriveParts(out32[:], in64K[:10000], in64K[10000:30000], in64K[30000:50000], in64K[50000:])
+	}); n != 0 {
+		t.Fatalf("KeyDeriver.DeriveParts(64KiB): got %v allocs/op, want 0", n)
+	}
+
+	_ = out32
+	_ = out64
+	_ = out96
+	_ = out256
+	_ = out2048
+}
+
+func BenchmarkKeyDeriver(b *testing.B) {
+	const ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+	kd := blake3.NewKeyDeriver(ctx)
+	src32 := make([]byte, 32)
+	src64 := make([]byte, 64)
+	var ctr [8]byte
+
+	b.Run("DeriveKey/32B_in/32B_out", func(b *testing.B) {
+		var out [32]byte
+		b.ReportAllocs()
+		b.SetBytes(32)
+		for b.Loop() {
+			blake3.DeriveKey(out[:], ctx, src32)
+		}
+	})
+	b.Run("DeriveKey/64B_in/32B_out", func(b *testing.B) {
+		var out [32]byte
+		b.ReportAllocs()
+		b.SetBytes(64)
+		for b.Loop() {
+			blake3.DeriveKey(out[:], ctx, src64)
+		}
+	})
+	b.Run("DeriveKey/64B_in/96B_out", func(b *testing.B) {
+		var out [96]byte
+		b.ReportAllocs()
+		b.SetBytes(96)
+		for b.Loop() {
+			blake3.DeriveKey(out[:], ctx, src64)
+		}
+	})
+	b.Run("Derive32/32B_in", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(32)
+		for b.Loop() {
+			_ = kd.Derive32(src32)
+		}
+	})
+	b.Run("Derive32/64B_in", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(64)
+		for b.Loop() {
+			_ = kd.Derive32(src64)
+		}
+	})
+	b.Run("Derive/32B_in/32B_out", func(b *testing.B) {
+		var out [32]byte
+		b.ReportAllocs()
+		b.SetBytes(32)
+		for b.Loop() {
+			kd.Derive(out[:], src32)
+		}
+	})
+	b.Run("Derive/64B_in/32B_out", func(b *testing.B) {
+		var out [32]byte
+		b.ReportAllocs()
+		b.SetBytes(64)
+		for b.Loop() {
+			kd.Derive(out[:], src64)
+		}
+	})
+	b.Run("Derive/64B_in/96B_out", func(b *testing.B) {
+		var out [96]byte
+		b.ReportAllocs()
+		b.SetBytes(96)
+		for b.Loop() {
+			kd.Derive(out[:], src64)
+		}
+	})
+	b.Run("DeriveParts/32B+8B/32B_out", func(b *testing.B) {
+		var out [32]byte
+		b.ReportAllocs()
+		b.SetBytes(40)
+		for b.Loop() {
+			kd.DeriveParts(out[:], src32, ctr[:])
+		}
+	})
+	b.Run("DeriveParts/32B+8B/96B_out", func(b *testing.B) {
+		var out [96]byte
+		b.ReportAllocs()
+		b.SetBytes(96)
+		for b.Loop() {
+			kd.DeriveParts(out[:], src32, ctr[:])
+		}
+	})
 }
