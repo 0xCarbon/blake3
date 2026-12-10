@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-10
+
 ### Added
 
 - **Pure-Go BLAKE3 (`github.com/0xCarbon/blake3`)**: zero-dependency Go 1.27.5+
@@ -48,4 +50,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and SIMD confinement checks, and an isolated Astro Starlight documentation
   workspace (`docs/` and `tools/docs/`).
 
-[Unreleased]: https://github.com/0xCarbon/blake3/commits/main
+[Unreleased]: https://github.com/0xCarbon/blake3/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/0xCarbon/blake3/releases/tag/v1.0.0
