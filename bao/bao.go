@@ -20,7 +20,6 @@ import (
 	"io"
 	"math"
 	"math/bits"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -134,22 +133,7 @@ func nodeOverlaps(pos, bufLen, effStart, effEnd uint64) bool {
 }
 
 func compressGroup(p []byte, counter uint64) guts.Node {
-	const bufsize = guts.MaxSIMD * guts.ChunkSize
-	if len(p) <= guts.ChunkSize {
-		return guts.CompressChunk(p, &guts.IV, counter, 0)
-	}
-	if len(p) <= bufsize {
-		return guts.CompressSlice(p, &guts.IV, counter, 0)
-	}
-
-	ts := guts.TreeStack{Key: guts.IV}
-	for len(p) > bufsize {
-		cv := guts.ChainingValue(guts.CompressBuffer((*[bufsize]byte)(p), bufsize, &guts.IV, counter+ts.Counter*guts.MaxSIMD, 0))
-		ts.PushSubtree(cv, 0)
-		p = p[bufsize:]
-	}
-	n := guts.CompressSlice(p, &guts.IV, counter+ts.Counter*guts.MaxSIMD, 0)
-	return ts.MergeFinal(n)
+	return guts.CompressTree(p, &guts.IV, counter, 0, 1)
 }
 
 // EncodedSize returns the size of a Bao encoding for the provided quantity
@@ -1005,19 +989,12 @@ type encNode struct {
 	leafSlot int16
 }
 
-// paddedCV places each subtree's output CV on its own 64-byte cache line to
-// eliminate false sharing during parallel Bao encoding.
-type paddedCV struct {
-	cv [8]uint32
-	_  [32]byte
-}
-
 // encTreeState pools all parallel Bao encoding metadata so encodeSliceParallel
 // avoids ~35.5 KiB of per-call heap allocations.
 type encTreeState struct {
 	nodes     [2*parallelBaoMaxSubtrees - 1]encNode
 	leafNodes [parallelBaoMaxSubtrees]int16
-	cvs       [parallelBaoMaxSubtrees]paddedCV
+	cvs       [parallelBaoMaxSubtrees]guts.PaddedCV
 	numNodes  int
 	numLeaves int
 	target    uint64
@@ -1067,7 +1044,7 @@ func (s *encTreeState) build(d, in []byte, counter uint64, flags uint32) int16 {
 func encodeLeafStaticWorker(s *encTreeState, slot int, group int) {
 	defer s.wg.Done()
 	nd := &s.nodes[s.leafNodes[slot]]
-	s.cvs[slot].cv = encodeSlice(nd.dst, nd.data, group, nd.counter, nd.flags, s.outboard)
+	s.cvs[slot].CV = encodeSlice(nd.dst, nd.data, group, nd.counter, nd.flags, s.outboard)
 }
 
 func encodeLeafDynamicLoop(s *encTreeState, group int) {
@@ -1077,7 +1054,7 @@ func encodeLeafDynamicLoop(s *encTreeState, group int) {
 			return
 		}
 		nd := &s.nodes[s.leafNodes[i]]
-		s.cvs[i].cv = encodeSlice(nd.dst, nd.data, group, nd.counter, nd.flags, s.outboard)
+		s.cvs[i].CV = encodeSlice(nd.dst, nd.data, group, nd.counter, nd.flags, s.outboard)
 	}
 }
 
@@ -1100,18 +1077,10 @@ type Options struct {
 	MaxThreads int
 }
 
-func resolveWorkers(maxThreads int) int {
-	procs := runtime.GOMAXPROCS(0)
-	if maxThreads <= 0 || maxThreads > procs {
-		return procs
-	}
-	return maxThreads
-}
-
 func encodeSliceParallel(dst, data []byte, group int, outboard bool, maxThreads int) [8]uint32 {
 	groupSize := uint64(guts.ChunkSize) << uint(group)
 	bufLen := uint64(len(data))
-	procs := resolveWorkers(maxThreads)
+	procs := guts.ResolveWorkers(maxThreads)
 	if procs <= 1 || bufLen <= groupSize || bufLen < parallelBaoMinInputLen {
 		return encodeSlice(dst, data, group, 0, guts.FlagRoot, outboard)
 	}
@@ -1142,7 +1111,7 @@ func encodeSliceParallel(dst, data []byte, group int, outboard bool, maxThreads 
 			go encodeLeafStaticWorker(s, i, group)
 		}
 		lastNd := &s.nodes[s.leafNodes[s.numLeaves-1]]
-		s.cvs[s.numLeaves-1].cv = encodeSlice(lastNd.dst, lastNd.data, group, lastNd.counter, lastNd.flags, outboard)
+		s.cvs[s.numLeaves-1].CV = encodeSlice(lastNd.dst, lastNd.data, group, lastNd.counter, lastNd.flags, outboard)
 		s.wg.Wait()
 	} else {
 		s.next.Store(0)
@@ -1158,7 +1127,7 @@ func encodeSliceParallel(dst, data []byte, group int, outboard bool, maxThreads 
 	for i := s.numNodes - 1; i >= 0; i-- {
 		nd := &s.nodes[i]
 		if nd.leftIdx < 0 {
-			nd.cv = s.cvs[nd.leafSlot].cv
+			nd.cv = s.cvs[nd.leafSlot].CV
 			continue
 		}
 		l := s.nodes[nd.leftIdx].cv
@@ -1187,7 +1156,7 @@ func (o Options) EncodeAppend(dst, data []byte) ([]byte, [32]byte) {
 	out := dst[oldLen:]
 	binary.LittleEndian.PutUint64(out[:8], uint64(len(data)))
 	var root [8]uint32
-	if uint64(len(data)) >= parallelBaoMinInputLen && resolveWorkers(o.MaxThreads) > 1 {
+	if uint64(len(data)) >= parallelBaoMinInputLen && guts.ResolveWorkers(o.MaxThreads) > 1 {
 		root = encodeSliceParallel(out[8:], data, o.Group, o.Outboard, o.MaxThreads)
 	} else {
 		root = encodeSlice(out[8:], data, o.Group, 0, guts.FlagRoot, o.Outboard)
@@ -1369,7 +1338,7 @@ func verifyLeafDynamicWorker(s *verifyTaskState, group int) {
 }
 
 func verifySliceParallel(rootCV [8]uint32, d, ob []byte, group int, groupSize, dataLen uint64, combined bool, maxThreads int) bool {
-	procs := resolveWorkers(maxThreads)
+	procs := guts.ResolveWorkers(maxThreads)
 	if procs <= 1 || dataLen <= groupSize || dataLen < parallelBaoMinInputLen {
 		return verifySliceWithPool(rootCV, d, ob, group, groupSize, dataLen, 0, guts.FlagRoot, combined)
 	}
@@ -1445,7 +1414,7 @@ func (o Options) VerifyBuf(data, outboard []byte, root [32]byte) bool {
 	}
 
 	rootCV := guts.BytesToCV(root[:])
-	if dataLen >= parallelBaoMinInputLen && resolveWorkers(o.MaxThreads) > 1 {
+	if dataLen >= parallelBaoMinInputLen && guts.ResolveWorkers(o.MaxThreads) > 1 {
 		if combined {
 			return verifySliceParallel(rootCV, outboard[8:], outboard[8:], o.Group, groupSize, dataLen, true, o.MaxThreads)
 		}
