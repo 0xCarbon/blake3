@@ -10,6 +10,7 @@ import (
 
 	"github.com/0xCarbon/blake3"
 	"github.com/0xCarbon/blake3/core"
+	"github.com/0xCarbon/blake3/internal/parallel"
 )
 
 const (
@@ -55,6 +56,7 @@ type ltCore struct {
 	itemDeriver   blake3.KeyDeriver
 	itemFlags     uint32
 	checksumFlags uint32
+	maxThreads    int32
 	variant       uint8
 }
 
@@ -96,22 +98,33 @@ func (c *ltCore) newItemHasher(expectedVariant uint8) *blake3.Hasher {
 	if !c.initialized(expectedVariant) {
 		panic(errUninitialized)
 	}
+	var ih *blake3.Hasher
 	if c.itemFlags == core.FlagDeriveKeyMaterial {
-		return c.itemDeriver.NewHasher(32)
+		ih = c.itemDeriver.NewHasher(32)
+	} else {
+		var key [32]byte
+		core.PutCV(key[:], c.itemCV)
+		ih = blake3.New(32, key[:])
 	}
-	var key [32]byte
-	core.PutCV(key[:], c.itemCV)
-	return blake3.New(32, key[:])
+	if c.maxThreads != 0 {
+		ih.SetMaxThreads(int(c.maxThreads))
+	}
+	return ih
 }
 
 func (c *ltCore) expandItem(out *[stateSize]byte, item []byte) {
-	root := core.CompressRoot(item, &c.itemCV, c.itemFlags, 0)
+	root := core.CompressRoot(item, &c.itemCV, c.itemFlags, int(c.maxThreads))
 	core.CompressBlocksRun(out[:], &root)
 }
 
-func (c *ltCore) expandString(out *[stateSize]byte, s string) {
+func (c *ltCore) accItem(dst *[stateSize]byte, item []byte, op core.XOFAccOp, weight uint32, maxThreads int) {
+	root := core.CompressRoot(item, &c.itemCV, c.itemFlags, maxThreads)
+	core.CompressBlocksAcc(dst[:], &root, op, weight)
+}
+
+func (c *ltCore) accString(dst *[stateSize]byte, s string, op core.XOFAccOp) {
 	root := compressRootString(s, &c.itemCV, c.itemFlags)
-	core.CompressBlocksRun(out[:], &root)
+	core.CompressBlocksAcc(dst[:], &root, op, 1)
 }
 
 func expandHash(out *[stateSize]byte, ih *blake3.Hasher) {
@@ -273,18 +286,23 @@ func (h *Hash16) NewItemHasher() *blake3.Hasher {
 	return h.core.newItemHasher(variant16)
 }
 
+// SetMaxThreads caps the number of worker goroutines used by h for parallel
+// operations ([Hash16.AddBatch], [Hash16.RemoveBatch],
+// [Hash16.AddWeightedBatch], and multi-chunk single items). Values <= 0 restore
+// the default (runtime.GOMAXPROCS(0)); 1 forces strictly serial execution with
+// zero goroutine fan-out.
+func (h *Hash16) SetMaxThreads(n int) {
+	h.core.maxThreads = parallel.ClampMaxThreads(n)
+}
+
 // Add inserts item into the multiset.
 func (h *Hash16) Add(item []byte) {
-	var buf [stateSize]byte
-	h.core.expandItem(&buf, item)
-	add16(&h.core.state, &buf)
+	h.core.accItem(&h.core.state, item, core.XOFAccAdd16, 1, int(h.core.maxThreads))
 }
 
 // AddString inserts s into the multiset without copying s to a heap byte slice.
 func (h *Hash16) AddString(s string) {
-	var buf [stateSize]byte
-	h.core.expandString(&buf, s)
-	add16(&h.core.state, &buf)
+	h.core.accString(&h.core.state, s, core.XOFAccAdd16)
 }
 
 // AddHash inserts the item represented by the streaming BLAKE3 hasher ih into
@@ -298,17 +316,13 @@ func (h *Hash16) AddHash(ih *blake3.Hasher) {
 
 // Remove deletes one occurrence of item from the multiset.
 func (h *Hash16) Remove(item []byte) {
-	var buf [stateSize]byte
-	h.core.expandItem(&buf, item)
-	sub16(&h.core.state, &buf)
+	h.core.accItem(&h.core.state, item, core.XOFAccSub16, 1, int(h.core.maxThreads))
 }
 
 // RemoveString deletes one occurrence of s from the multiset without copying s
 // to a heap byte slice.
 func (h *Hash16) RemoveString(s string) {
-	var buf [stateSize]byte
-	h.core.expandString(&buf, s)
-	sub16(&h.core.state, &buf)
+	h.core.accString(&h.core.state, s, core.XOFAccSub16)
 }
 
 // RemoveHash deletes one occurrence of the item represented by ih from the
@@ -328,15 +342,13 @@ func (h *Hash16) AddWeighted(item []byte, weight int64) {
 	case 0:
 		return
 	case 1:
-		h.Add(item)
+		h.core.accItem(&h.core.state, item, core.XOFAccAdd16, 1, int(h.core.maxThreads))
 		return
 	case 0xffff:
-		h.Remove(item)
+		h.core.accItem(&h.core.state, item, core.XOFAccSub16, 1, int(h.core.maxThreads))
 		return
 	}
-	var buf [stateSize]byte
-	h.core.expandItem(&buf, item)
-	mulAdd16(&h.core.state, &buf, w)
+	h.core.accItem(&h.core.state, item, core.XOFAccMulAdd16, uint32(w), int(h.core.maxThreads))
 }
 
 // AddHashWeighted adds the item represented by ih with signed multiplicity
@@ -357,6 +369,30 @@ func (h *Hash16) AddHashWeighted(ih *blake3.Hasher, weight int64) {
 	expandHash(buf, ih)
 	mulAdd16(&h.core.state, buf, w)
 	xofBufPool.Put(buf)
+}
+
+// AddBatch inserts all elements of items into the multiset, producing output
+// bit-identical to calling [Hash16.Add] for each element in any order. Large
+// batches fan out across worker goroutines up to h's max-threads limit; small
+// batches run serially with zero allocations.
+func (h *Hash16) AddBatch(items [][]byte) {
+	h.core.applyBatch(items, batchAdd16)
+}
+
+// RemoveBatch deletes one occurrence of each element of items from the
+// multiset, producing output bit-identical to calling [Hash16.Remove] for each
+// element in any order. Large batches fan out across worker goroutines up to
+// h's max-threads limit; small batches run serially with zero allocations.
+func (h *Hash16) RemoveBatch(items [][]byte) {
+	h.core.applyBatch(items, batchSub16)
+}
+
+// AddWeightedBatch adds each weighted item in items to the multiset, producing
+// output bit-identical to calling [Hash16.AddWeighted] for each element in any
+// order. Large batches fan out across worker goroutines up to h's max-threads
+// limit; small batches run serially with zero allocations.
+func (h *Hash16) AddWeightedBatch(items []WeightedItem) {
+	h.core.applyWeightedBatch(items, batchWeighted16)
 }
 
 // Combine merges other's multiset state into h (h += other). It is safe when
@@ -458,18 +494,23 @@ func (h *Hash32) NewItemHasher() *blake3.Hasher {
 	return h.core.newItemHasher(variant32)
 }
 
+// SetMaxThreads caps the number of worker goroutines used by h for parallel
+// operations ([Hash32.AddBatch], [Hash32.RemoveBatch],
+// [Hash32.AddWeightedBatch], and multi-chunk single items). Values <= 0 restore
+// the default (runtime.GOMAXPROCS(0)); 1 forces strictly serial execution with
+// zero goroutine fan-out.
+func (h *Hash32) SetMaxThreads(n int) {
+	h.core.maxThreads = parallel.ClampMaxThreads(n)
+}
+
 // Add inserts item into the multiset.
 func (h *Hash32) Add(item []byte) {
-	var buf [stateSize]byte
-	h.core.expandItem(&buf, item)
-	add32(&h.core.state, &buf)
+	h.core.accItem(&h.core.state, item, core.XOFAccAdd32, 1, int(h.core.maxThreads))
 }
 
 // AddString inserts s into the multiset without copying s to a heap byte slice.
 func (h *Hash32) AddString(s string) {
-	var buf [stateSize]byte
-	h.core.expandString(&buf, s)
-	add32(&h.core.state, &buf)
+	h.core.accString(&h.core.state, s, core.XOFAccAdd32)
 }
 
 // AddHash inserts the item represented by the streaming BLAKE3 hasher ih into
@@ -483,17 +524,13 @@ func (h *Hash32) AddHash(ih *blake3.Hasher) {
 
 // Remove deletes one occurrence of item from the multiset.
 func (h *Hash32) Remove(item []byte) {
-	var buf [stateSize]byte
-	h.core.expandItem(&buf, item)
-	sub32(&h.core.state, &buf)
+	h.core.accItem(&h.core.state, item, core.XOFAccSub32, 1, int(h.core.maxThreads))
 }
 
 // RemoveString deletes one occurrence of s from the multiset without copying s
 // to a heap byte slice.
 func (h *Hash32) RemoveString(s string) {
-	var buf [stateSize]byte
-	h.core.expandString(&buf, s)
-	sub32(&h.core.state, &buf)
+	h.core.accString(&h.core.state, s, core.XOFAccSub32)
 }
 
 // RemoveHash deletes one occurrence of the item represented by ih from the
@@ -513,15 +550,13 @@ func (h *Hash32) AddWeighted(item []byte, weight int64) {
 	case 0:
 		return
 	case 1:
-		h.Add(item)
+		h.core.accItem(&h.core.state, item, core.XOFAccAdd32, 1, int(h.core.maxThreads))
 		return
 	case 0xffffffff:
-		h.Remove(item)
+		h.core.accItem(&h.core.state, item, core.XOFAccSub32, 1, int(h.core.maxThreads))
 		return
 	}
-	var buf [stateSize]byte
-	h.core.expandItem(&buf, item)
-	mulAdd32(&h.core.state, &buf, w)
+	h.core.accItem(&h.core.state, item, core.XOFAccMulAdd32, w, int(h.core.maxThreads))
 }
 
 // AddHashWeighted adds the item represented by ih with signed multiplicity
@@ -542,6 +577,30 @@ func (h *Hash32) AddHashWeighted(ih *blake3.Hasher, weight int64) {
 	expandHash(buf, ih)
 	mulAdd32(&h.core.state, buf, w)
 	xofBufPool.Put(buf)
+}
+
+// AddBatch inserts all elements of items into the multiset, producing output
+// bit-identical to calling [Hash32.Add] for each element in any order. Large
+// batches fan out across worker goroutines up to h's max-threads limit; small
+// batches run serially with zero allocations.
+func (h *Hash32) AddBatch(items [][]byte) {
+	h.core.applyBatch(items, batchAdd32)
+}
+
+// RemoveBatch deletes one occurrence of each element of items from the
+// multiset, producing output bit-identical to calling [Hash32.Remove] for each
+// element in any order. Large batches fan out across worker goroutines up to
+// h's max-threads limit; small batches run serially with zero allocations.
+func (h *Hash32) RemoveBatch(items [][]byte) {
+	h.core.applyBatch(items, batchSub32)
+}
+
+// AddWeightedBatch adds each weighted item in items to the multiset, producing
+// output bit-identical to calling [Hash32.AddWeighted] for each element in any
+// order. Large batches fan out across worker goroutines up to h's max-threads
+// limit; small batches run serially with zero allocations.
+func (h *Hash32) AddWeightedBatch(items []WeightedItem) {
+	h.core.applyWeightedBatch(items, batchWeighted32)
 }
 
 // Combine merges other's multiset state into h (h += other). It is safe when

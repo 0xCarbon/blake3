@@ -89,3 +89,31 @@ func ExampleNewKeyed16() {
 	// wire bytes: 2056
 	// empty after remove: true
 }
+
+func ExampleHash16_AddBatch() {
+	const ctx = "example.com 2026-01-01 bulk sync v1"
+
+	rows := [][]byte{
+		[]byte("record:1"),
+		[]byte("record:2"),
+		[]byte("record:3"),
+	}
+
+	bulk := lthash.New16(ctx)
+	bulk.AddBatch(rows)
+
+	weighted := lthash.New16(ctx)
+	weighted.AddWeightedBatch([]lthash.WeightedItem{
+		{Data: []byte("record:3"), Weight: 1},
+		{Data: []byte("record:1"), Weight: 1},
+		{Data: []byte("record:2"), Weight: 1},
+	})
+
+	fmt.Println("batch matches weighted batch:", bulk.Equal(weighted))
+	bulk.RemoveBatch(rows)
+	fmt.Println("empty after RemoveBatch:", bulk.Equal(lthash.New16(ctx)))
+
+	// Output:
+	// batch matches weighted batch: true
+	// empty after RemoveBatch: true
+}

@@ -115,6 +115,65 @@ func FuzzLtHashOps(f *testing.F) {
 		if !dec32.Equal(h32ab) || dec32.Checksum() != h32ab.Checksum() {
 			t.Fatal("Hash32 binary round-trip mismatch")
 		}
+
+		// Batch API parity: serial AddWeightedBatch + AddBatch/RemoveBatch
+		// across both below-threshold and parallel-threshold batch sizes.
+		wb16 := New16(ctx)
+		wb16.AddWeightedBatch([]WeightedItem{{Data: a, Weight: wa}, {Data: b, Weight: wb}})
+		if !wb16.Equal(h16ab) {
+			t.Fatal("Hash16 AddWeightedBatch mismatch")
+		}
+		wb32 := New32(ctx)
+		wb32.AddWeightedBatch([]WeightedItem{{Data: a, Weight: wa}, {Data: b, Weight: wb}})
+		if !wb32.Equal(h32ab) {
+			t.Fatal("Hash32 AddWeightedBatch mismatch")
+		}
+
+		// Exercise parallel batch path (len >= parallelBatchMinItems) with short slices
+		// to keep fuzz iterations fast while covering goroutine sharding & merge.
+		shortA, shortB := a, b
+		if len(shortA) > 128 {
+			shortA = shortA[:128]
+		}
+		if len(shortB) > 128 {
+			shortB = shortB[:128]
+		}
+		const parCount = parallelBatchMinItems + 6
+		parItems := make([][]byte, parCount)
+		for i := range parCount {
+			if i%2 == 0 {
+				parItems[i] = shortA
+			} else {
+				parItems[i] = shortB
+			}
+		}
+		half := int64(parCount / 2)
+
+		p16 := New16(ctx)
+		p16.AddBatch(parItems)
+		expP16 := New16(ctx)
+		expP16.AddWeighted(shortA, half)
+		expP16.AddWeighted(shortB, half)
+		if !p16.Equal(expP16) {
+			t.Fatal("Hash16 parallel AddBatch mismatch")
+		}
+		p16.RemoveBatch(parItems)
+		if !p16.Equal(New16(ctx)) {
+			t.Fatal("Hash16 parallel RemoveBatch did not cancel")
+		}
+
+		p32 := New32(ctx)
+		p32.AddBatch(parItems)
+		expP32 := New32(ctx)
+		expP32.AddWeighted(shortA, half)
+		expP32.AddWeighted(shortB, half)
+		if !p32.Equal(expP32) {
+			t.Fatal("Hash32 parallel AddBatch mismatch")
+		}
+		p32.RemoveBatch(parItems)
+		if !p32.Equal(New32(ctx)) {
+			t.Fatal("Hash32 parallel RemoveBatch did not cancel")
+		}
 	})
 }
 

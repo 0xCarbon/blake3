@@ -35,6 +35,16 @@
 // AddHash / RemoveHash / AddHashWeighted produce bit-identical results to
 // single-shot Add / Remove / AddWeighted.
 //
+// # Parallel Bulk Ingestion
+//
+// [Hash16.AddBatch], [Hash16.RemoveBatch], [Hash16.AddWeightedBatch] (and the
+// matching [Hash32] methods using [WeightedItem]) ingest slices of items with
+// bit-identical results to serial single-item calls in any order. Small batches
+// execute serially directly into the accumulator with zero allocations; large
+// batches shard across worker goroutines with per-worker local accumulators and
+// a single SIMD reduction. Call [Hash16.SetMaxThreads] or [Hash32.SetMaxThreads]
+// to cap concurrency (1 forces strictly serial zero-allocation execution).
+//
 // Both [Hash16] and [Hash32] implement [encoding.BinaryMarshaler],
 // [encoding.BinaryUnmarshaler], and [encoding.BinaryAppender] using a fixed
 // 2056-byte little-endian wire format that carries only the versioned header,
