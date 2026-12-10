@@ -1,0 +1,71 @@
+version: "2"
+
+run:
+  timeout: 30s
+  relative-path-mode: gomod
+  tests: true
+
+linters:
+  default: none
+  enable:
+    # Go/toolchain correctness and focused static analysis.
+    - asasalint
+    - bidichk
+    - bodyclose
+    - canonicalheader
+    - durationcheck
+    - errchkjson
+    - errorlint
+    - errname
+    - fatcontext
+    - gocheckcompilerdirectives
+    - gochecksumtype
+    - goprintffuncname
+    - govet
+    - ineffassign
+    - loggercheck
+    - nilnesserr
+    - nolintlint
+    - nosprintfhostport
+    - reassign
+    - staticcheck
+    - unparam
+    - unused
+
+    # Go 1.27 modernization and standard-library preference.
+    - exptostd
+    - intrange
+    - mirror
+    - modernize
+    - perfsprint
+    - usestdlibvars
+    - usetesting
+    - unconvert
+    - wastedassign
+
+    # Documentation and test hygiene.
+    - godoclint
+    - misspell
+    - testableexamples
+  settings:
+    perfsprint:
+      # errors.New versus fmt.Errorf is not a performance boundary. Retain the
+      # data-formatting checks without creating a project-wide style rewrite.
+      error-format: false
+    staticcheck:
+      # Go's version-aware modernize analyzer owns optional rewrites.
+      # Staticcheck remains focused on correctness and simplification checks.
+      checks:
+        - SA*
+        - S1*
+  exclusions:
+    generated: strict
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+output:
+  sort-order:
+    - linter
+    - file
