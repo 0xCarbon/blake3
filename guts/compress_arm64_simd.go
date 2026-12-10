@@ -4,20 +4,6 @@ package guts
 
 import "simd/archsimd"
 
-// msgSchedule4Way holds the BLAKE3 7-round message word permutation table.
-// Indexing mv[s[i]&15] inside an explicit 7-round loop breaks Go SSA
-// cross-round CSE on mv[0..15], keeping 16 state + 6 rot/shift + 2 ctr = 24
-// NEON registers resident with zero stack spills.
-var msgSchedule4Way = [7][16]uint8{
-	{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-	{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
-	{3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
-	{10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
-	{12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
-	{9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
-	{11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
-}
-
 var (
 	rot16MaskNEON = [16]uint8{2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13}
 	rot8MaskNEON  = [16]uint8{1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12}
@@ -118,10 +104,10 @@ func compressChunks4Slices(cvs *[4][8]uint32, s0, s1, s2, s3 []byte, key *[8]uin
 		v14 := archsimd.LoadUint32x4Array(&blockLen4)
 		v15 := archsimd.BroadcastUint32x4(f)
 
-		// Loop over msgSchedule4Way to break Go SSA cross-round CSE on mv[0..15],
+		// Loop over msgSchedule to break Go SSA cross-round CSE on mv[0..15],
 		// keeping 16 state + 6 rot/shift + 2 ctr = 24 <= 31 NEON regs spill-free.
 		for r := range 7 {
-			s := &msgSchedule4Way[r]
+			s := &msgSchedule[r]
 			v0, v4, v8, v12 = g4NEON(v0, v4, v8, v12, &mv[s[0]&15], &mv[s[1]&15], r16, r8, shR12, shL20, shR7, shL25)
 			v1, v5, v9, v13 = g4NEON(v1, v5, v9, v13, &mv[s[2]&15], &mv[s[3]&15], r16, r8, shR12, shL20, shR7, shL25)
 			v2, v6, v10, v14 = g4NEON(v2, v6, v10, v14, &mv[s[4]&15], &mv[s[5]&15], r16, r8, shR12, shL20, shR7, shL25)
@@ -224,7 +210,7 @@ func compressParents4Out(parents *[4][8]uint32, cvs *[8][8]uint32, key *[8]uint3
 	shL25 := archsimd.LoadInt32x4Array(&shiftL25NEON)
 
 	for r := range 7 {
-		s := &msgSchedule4Way[r]
+		s := &msgSchedule[r]
 		v0, v4, v8, v12 = g4NEON(v0, v4, v8, v12, &mv[s[0]&15], &mv[s[1]&15], r16, r8, shR12, shL20, shR7, shL25)
 		v1, v5, v9, v13 = g4NEON(v1, v5, v9, v13, &mv[s[2]&15], &mv[s[3]&15], r16, r8, shR12, shL20, shR7, shL25)
 		v2, v6, v10, v14 = g4NEON(v2, v6, v10, v14, &mv[s[4]&15], &mv[s[5]&15], r16, r8, shR12, shL20, shR7, shL25)
@@ -285,7 +271,7 @@ func compressBlocksRun4(dst []byte, block *[16]uint32, cv *[8]uint32, counter ui
 		v15 := flVec
 
 		for r := range 7 {
-			s := &msgSchedule4Way[r]
+			s := &msgSchedule[r]
 			v0, v4, v8, v12 = g4NEON(v0, v4, v8, v12, &mv[s[0]&15], &mv[s[1]&15], r16, r8, shR12, shL20, shR7, shL25)
 			v1, v5, v9, v13 = g4NEON(v1, v5, v9, v13, &mv[s[2]&15], &mv[s[3]&15], r16, r8, shR12, shL20, shR7, shL25)
 			v2, v6, v10, v14 = g4NEON(v2, v6, v10, v14, &mv[s[4]&15], &mv[s[5]&15], r16, r8, shR12, shL20, shR7, shL25)

@@ -34,12 +34,28 @@ func sum256BlockInto(out *[32]byte, b []byte) {
 	sum256BlockIntoGeneric(out, b)
 }
 
+func sum256BlockCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum256BlockCVIntoGeneric(out, cv, b, flags)
+}
+
+func sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum512BlockCVIntoGeneric(out, cv, b, flags)
+}
+
 func sum256Chunk(b []byte) [32]byte {
 	return sum256ChunkGeneric(b)
 }
 
 func sum256ChunkInto(out *[32]byte, b []byte) {
 	sum256ChunkIntoGeneric(out, b)
+}
+
+func sum256ChunkCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum256ChunkCVIntoGeneric(out, cv, b, flags)
+}
+
+func compressCVBlock(cv *[8]uint32, b []byte, flags uint32) [8]uint32 {
+	return compressCVBlockGeneric(cv, b, flags)
 }
 
 func sum256Parent(left, right *[8]uint32) [32]byte {
@@ -209,6 +225,27 @@ func compressBlocks(out *[MaxSIMD * BlockSize]byte, n Node) {
 
 func compressBlocksRun(dst []byte, n *Node) {
 	compressBlocksRun4(dst, &n.Block, &n.CV, n.Counter, n.BlockLen, n.Flags)
+}
+
+func compressBlocksN(dst []byte, n *Node) {
+	ctr := n.Counter
+	if full := len(dst) &^ (4*BlockSize - 1); full > 0 {
+		compressBlocksRun4(dst[:full], &n.Block, &n.CV, ctr, n.BlockLen, n.Flags)
+		dst = dst[full:]
+		ctr += uint64(full / BlockSize)
+	}
+	if len(dst) == 0 {
+		return
+	}
+	if len(dst) > 2*BlockSize {
+		var tmp [4 * BlockSize]byte
+		compressBlocksRun4(tmp[:], &n.Block, &n.CV, ctr, n.BlockLen, n.Flags)
+		copy(dst, tmp[:])
+		return
+	}
+	tmpNode := *n
+	tmpNode.Counter = ctr
+	compressBlocksNGeneric(dst, &tmpNode)
 }
 
 func counters4(counter uint64) (lo, hi archsimd.Uint32x4) {

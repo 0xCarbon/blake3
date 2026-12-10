@@ -549,7 +549,7 @@ func putDigest64(out *[64]byte, cv *[8]uint32, s0, s1, s2, s3, s4, s5, s6, s7, s
 	binary.LittleEndian.PutUint32(out[60:], s15^cv[7])
 }
 
-func sum256BlockIntoGeneric(out *[32]byte, src []byte) {
+func sum256BlockCVIntoGeneric(out *[32]byte, cv *[8]uint32, src []byte, flags uint32) {
 	var block [16]uint32
 	if len(src) == BlockSize {
 		loadBlockWords(&block, src)
@@ -558,8 +558,12 @@ func sum256BlockIntoGeneric(out *[32]byte, src []byte) {
 		copy(pad[:], src)
 		loadBlockWords(&block, pad[:])
 	}
-	s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&IV, &block, 0, uint32(len(src)), FlagChunkStart|FlagChunkEnd|FlagRoot)
+	s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &block, 0, uint32(len(src)), flags|FlagChunkStart|FlagChunkEnd|FlagRoot)
 	putDigest32(out, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
+}
+
+func sum256BlockIntoGeneric(out *[32]byte, src []byte) {
+	sum256BlockCVIntoGeneric(out, &IV, src, 0)
 }
 
 func sum256BlockGeneric(src []byte) (out [32]byte) {
@@ -567,20 +571,20 @@ func sum256BlockGeneric(src []byte) (out [32]byte) {
 	return out
 }
 
-func sum256ChunkIntoGeneric(out *[32]byte, src []byte) {
+func sum256ChunkCVIntoGeneric(out *[32]byte, key *[8]uint32, src []byte, flags uint32) {
 	if len(src) <= BlockSize {
-		sum256BlockIntoGeneric(out, src)
+		sum256BlockCVIntoGeneric(out, key, src, flags)
 		return
 	}
-	cv := IV
-	flags := uint32(FlagChunkStart)
+	cv := *key
+	blockFlags := flags | FlagChunkStart
 	var block [16]uint32
 	for len(src) > BlockSize {
 		loadBlockWords(&block, src)
-		s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&cv, &block, 0, BlockSize, flags)
+		s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&cv, &block, 0, BlockSize, blockFlags)
 		cv[0], cv[1], cv[2], cv[3] = s0^s8, s1^s9, s2^s10, s3^s11
 		cv[4], cv[5], cv[6], cv[7] = s4^s12, s5^s13, s6^s14, s7^s15
-		flags = 0
+		blockFlags = flags
 		src = src[BlockSize:]
 	}
 	if len(src) == BlockSize {
@@ -590,8 +594,24 @@ func sum256ChunkIntoGeneric(out *[32]byte, src []byte) {
 		copy(pad[:], src)
 		loadBlockWords(&block, pad[:])
 	}
-	s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&cv, &block, 0, uint32(len(src)), FlagChunkEnd|FlagRoot)
+	s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&cv, &block, 0, uint32(len(src)), flags|FlagChunkEnd|FlagRoot)
 	putDigest32(out, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
+}
+
+func sum256ChunkIntoGeneric(out *[32]byte, src []byte) {
+	sum256ChunkCVIntoGeneric(out, &IV, src, 0)
+}
+
+func compressCVBlockGeneric(cv *[8]uint32, src []byte, flags uint32) [8]uint32 {
+	var block [16]uint32
+	if len(src) == BlockSize {
+		loadBlockWords(&block, src)
+	} else {
+		var pad [BlockSize]byte
+		copy(pad[:], src)
+		loadBlockWords(&block, pad[:])
+	}
+	return compressChainingValueGeneric(cv, &block, 0, uint32(len(src)), flags)
 }
 
 func sum256ChunkGeneric(src []byte) (out [32]byte) {
@@ -621,7 +641,7 @@ func sum256NodeGeneric(n *Node) (out [32]byte) {
 	return out
 }
 
-func sum512BlockIntoGeneric(out *[64]byte, src []byte) {
+func sum512BlockCVIntoGeneric(out *[64]byte, cv *[8]uint32, src []byte, flags uint32) {
 	var block [16]uint32
 	if len(src) == BlockSize {
 		loadBlockWords(&block, src)
@@ -630,8 +650,12 @@ func sum512BlockIntoGeneric(out *[64]byte, src []byte) {
 		copy(pad[:], src)
 		loadBlockWords(&block, pad[:])
 	}
-	s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&IV, &block, 0, uint32(len(src)), FlagChunkStart|FlagChunkEnd|FlagRoot)
-	putDigest64(out, &IV, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
+	s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(cv, &block, 0, uint32(len(src)), flags|FlagChunkStart|FlagChunkEnd|FlagRoot)
+	putDigest64(out, cv, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
+}
+
+func sum512BlockIntoGeneric(out *[64]byte, src []byte) {
+	sum512BlockCVIntoGeneric(out, &IV, src, 0)
 }
 
 func sum512NodeIntoGeneric(out *[64]byte, n *Node) {
@@ -675,5 +699,21 @@ func compressBlocksRunGeneric(dst []byte, n *Node) {
 		s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&n.CV, &n.Block, ctr, n.BlockLen, n.Flags)
 		putDigest64((*[64]byte)(dst[i:i+BlockSize]), &n.CV, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
 		ctr++
+	}
+}
+
+func compressBlocksNGeneric(dst []byte, n *Node) {
+	ctr := n.Counter
+	for len(dst) >= BlockSize {
+		s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&n.CV, &n.Block, ctr, n.BlockLen, n.Flags)
+		putDigest64((*[64]byte)(dst[:BlockSize]), &n.CV, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
+		dst = dst[BlockSize:]
+		ctr++
+	}
+	if len(dst) > 0 {
+		var tmp [BlockSize]byte
+		s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 := compressRoundsGeneric(&n.CV, &n.Block, ctr, n.BlockLen, n.Flags)
+		putDigest64(&tmp, &n.CV, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
+		copy(dst, tmp[:])
 	}
 }

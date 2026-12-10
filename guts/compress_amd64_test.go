@@ -167,6 +167,48 @@ func TestAMD64DispatchTiers(t *testing.T) {
 				if gotBlocks != wantBlocks {
 					t.Fatalf("compressBlocks(counter=%d) mismatch", ctr)
 				}
+				for _, dstLen := range []int{0, 1, 31, 64, 65, 96, 128, 192, 256, 300, 512, 768, 1000, 1024, 1500} {
+					gotN := make([]byte, dstLen)
+					wantN := make([]byte, dstLen)
+					CompressBlocksN(gotN, &n)
+					compressBlocksNGeneric(wantN, &n)
+					for i := range dstLen {
+						if gotN[i] != wantN[i] {
+							t.Fatalf("CompressBlocksN(len=%d, ctr=%d)[%d]: got %x, want %x", dstLen, ctr, i, gotN[i], wantN[i])
+						}
+					}
+				}
+			}
+
+			// Direct-CV byte-to-SIMD primitives across all block/chunk boundaries.
+			for _, fl := range []uint32{0, FlagKeyedHash, FlagDeriveKeyMaterial, FlagDeriveKeyContext} {
+				for _, n := range []int{0, 1, 31, 32, 63, 64} {
+					var got256, want256 [32]byte
+					Sum256BlockCVInto(&got256, &key, buf[:n], fl)
+					sum256BlockCVIntoGeneric(&want256, &key, buf[:n], fl)
+					if got256 != want256 {
+						t.Fatalf("Sum256BlockCVInto(len=%d, flags=%d): got %x, want %x", n, fl, got256, want256)
+					}
+					var got512, want512 [64]byte
+					Sum512BlockCVInto(&got512, &key, buf[:n], fl)
+					sum512BlockCVIntoGeneric(&want512, &key, buf[:n], fl)
+					if got512 != want512 {
+						t.Fatalf("Sum512BlockCVInto(len=%d, flags=%d): got %x, want %x", n, fl, got512, want512)
+					}
+					gotCV := CompressCVBlock(&key, buf[:n], fl|FlagChunkStart|FlagChunkEnd|FlagRoot)
+					wantCV := compressCVBlockGeneric(&key, buf[:n], fl|FlagChunkStart|FlagChunkEnd|FlagRoot)
+					if gotCV != wantCV {
+						t.Fatalf("CompressCVBlock(len=%d, flags=%d): got %x, want %x", n, fl, gotCV, wantCV)
+					}
+				}
+				for _, n := range []int{0, 1, 63, 64, 65, 128, 255, 512, 1023, 1024} {
+					var got256, want256 [32]byte
+					Sum256ChunkCVInto(&got256, &key, buf[:n], fl)
+					sum256ChunkCVIntoGeneric(&want256, &key, buf[:n], fl)
+					if got256 != want256 {
+						t.Fatalf("Sum256ChunkCVInto(len=%d, flags=%d): got %x, want %x", n, fl, got256, want256)
+					}
+				}
 			}
 
 			// CompressChunks + CompressParents for every count 1..16 (both exact slice and full buffer)
@@ -351,12 +393,12 @@ func TestAVX512TransposeModel(t *testing.T) {
 		}
 	}
 
-	// Verify msgScheduleX86 matches repeated BLAKE3 MSG_PERMUTATION across all 7 rounds.
+	// Verify msgSchedule matches repeated BLAKE3 MSG_PERMUTATION across all 7 rounds.
 	perm := [16]uint8{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8}
 	cur := [16]uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 	for r := range 7 {
-		if msgScheduleX86[r] != cur {
-			t.Fatalf("msgScheduleX86[%d] = %v, want %v", r, msgScheduleX86[r], cur)
+		if msgSchedule[r] != cur {
+			t.Fatalf("msgSchedule[%d] = %v, want %v", r, msgSchedule[r], cur)
 		}
 		var next [16]uint8
 		for i := range 16 {

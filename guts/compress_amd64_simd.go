@@ -85,17 +85,6 @@ var (
 	// into the low and high 256-bit halves in a single VPERMI2Q stage).
 	cvLoIdx64 = [8]uint64{0, 1, 8, 9, 4, 5, 12, 13}
 	cvHiIdx64 = [8]uint64{2, 3, 10, 11, 6, 7, 14, 15}
-
-	// BLAKE3 7-round message word schedule shared across x86 SIMD kernels.
-	msgScheduleX86 = [7][16]uint8{
-		{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-		{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
-		{3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
-		{10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
-		{12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
-		{9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
-		{11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
-	}
 )
 
 // avx512Scratch provides 64-byte-aligned heap scratch storage (1024 bytes) for
@@ -211,6 +200,52 @@ func sum256BlockIntoSlow(out *[32]byte, b []byte) {
 	} else {
 		sum256BlockIntoGeneric(out, b)
 	}
+}
+
+func sum256BlockCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	if haveAVX512 {
+		sum256BlockCVIntoAVX512(out, cv, b, flags)
+		return
+	}
+	if haveAVX {
+		sum256BlockCVIntoAVX(out, cv, b, flags)
+		return
+	}
+	sum256BlockCVIntoGeneric(out, cv, b, flags)
+}
+
+func sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
+	if haveAVX512 {
+		sum512BlockCVIntoAVX512(out, cv, b, flags)
+		return
+	}
+	if haveAVX {
+		sum512BlockCVIntoAVX(out, cv, b, flags)
+		return
+	}
+	sum512BlockCVIntoGeneric(out, cv, b, flags)
+}
+
+func sum256ChunkCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	if haveAVX512 {
+		sum256ChunkCVIntoAVX512(out, cv, b, flags)
+		return
+	}
+	if haveAVX {
+		sum256ChunkCVIntoAVX(out, cv, b, flags)
+		return
+	}
+	sum256ChunkCVIntoGeneric(out, cv, b, flags)
+}
+
+func compressCVBlock(cv *[8]uint32, b []byte, flags uint32) [8]uint32 {
+	if haveAVX512 {
+		return compressCVBlockAVX512(cv, b, flags)
+	}
+	if haveAVX {
+		return compressCVBlockAVX(cv, b, flags)
+	}
+	return compressCVBlockGeneric(cv, b, flags)
 }
 
 func sum256Chunk(b []byte) (out [32]byte) {
@@ -457,6 +492,19 @@ func compressBlocksRun(dst []byte, n *Node) {
 	}
 }
 
+func compressBlocksN(dst []byte, n *Node) {
+	switch {
+	case haveAVX512:
+		compressBlocksNAVX512(dst, n)
+	case haveAVX2:
+		compressBlocksNAVX2(dst, n)
+	case haveAVX:
+		compressBlocksNAVX(dst, n)
+	default:
+		compressBlocksNGeneric(dst, n)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // 128-bit AVX row-wise kernels (single node, Sum256Block, Sum256Chunk, single chunk blocks)
 // -----------------------------------------------------------------------------
@@ -564,6 +612,176 @@ func sum256ChunkShortTailIntoAVX(out *[32]byte, a, bv archsimd.Uint32x4, b []byt
 	a, bv, c, d = roundsRowAVX(a, bv, c, d, m0, m1, m2, m3)
 	a.Xor(c).ReshapeToUint8s().Store(out[0:16])
 	bv.Xor(d).ReshapeToUint8s().Store(out[16:32])
+}
+
+func sum256BlockCVIntoAVX(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	if len(b) != BlockSize {
+		sum256ShortBlockCVIntoAVX(out, cv, b, flags)
+		return
+	}
+	_ = b[63]
+	a := archsimd.LoadUint32x4(cv[0:4])
+	bv := archsimd.LoadUint32x4(cv[4:8])
+	c := archsimd.LoadUint32x4Array(&iv4)
+	d := makeRow3AVX(0, BlockSize, flags|FlagChunkStart|FlagChunkEnd|FlagRoot)
+	m0 := archsimd.LoadUint8x16(b[0:16]).ReshapeToUint32s()
+	m1 := archsimd.LoadUint8x16(b[16:32]).ReshapeToUint32s()
+	m2 := archsimd.LoadUint8x16(b[32:48]).ReshapeToUint32s()
+	m3 := archsimd.LoadUint8x16(b[48:64]).ReshapeToUint32s()
+	a, bv, c, d = roundsRowAVX(a, bv, c, d, m0, m1, m2, m3)
+	a.Xor(c).ReshapeToUint8s().Store(out[0:16])
+	bv.Xor(d).ReshapeToUint8s().Store(out[16:32])
+}
+
+//go:noinline
+func sum256ShortBlockCVIntoAVX(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	var pad [BlockSize]byte
+	copy(pad[:], b)
+	a := archsimd.LoadUint32x4(cv[0:4])
+	bv := archsimd.LoadUint32x4(cv[4:8])
+	c := archsimd.LoadUint32x4Array(&iv4)
+	d := makeRow3AVX(0, uint32(len(b)), flags|FlagChunkStart|FlagChunkEnd|FlagRoot)
+	m0 := archsimd.LoadUint8x16(pad[0:16]).ReshapeToUint32s()
+	m1 := archsimd.LoadUint8x16(pad[16:32]).ReshapeToUint32s()
+	m2 := archsimd.LoadUint8x16(pad[32:48]).ReshapeToUint32s()
+	m3 := archsimd.LoadUint8x16(pad[48:64]).ReshapeToUint32s()
+	a, bv, c, d = roundsRowAVX(a, bv, c, d, m0, m1, m2, m3)
+	a.Xor(c).ReshapeToUint8s().Store(out[0:16])
+	bv.Xor(d).ReshapeToUint8s().Store(out[16:32])
+}
+
+func sum512BlockCVIntoAVX(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
+	var m0, m1, m2, m3 archsimd.Uint32x4
+	if len(b) == BlockSize {
+		_ = b[63]
+		m0 = archsimd.LoadUint8x16(b[0:16]).ReshapeToUint32s()
+		m1 = archsimd.LoadUint8x16(b[16:32]).ReshapeToUint32s()
+		m2 = archsimd.LoadUint8x16(b[32:48]).ReshapeToUint32s()
+		m3 = archsimd.LoadUint8x16(b[48:64]).ReshapeToUint32s()
+	} else {
+		var pad [BlockSize]byte
+		copy(pad[:], b)
+		m0 = archsimd.LoadUint8x16(pad[0:16]).ReshapeToUint32s()
+		m1 = archsimd.LoadUint8x16(pad[16:32]).ReshapeToUint32s()
+		m2 = archsimd.LoadUint8x16(pad[32:48]).ReshapeToUint32s()
+		m3 = archsimd.LoadUint8x16(pad[48:64]).ReshapeToUint32s()
+	}
+	cv0 := archsimd.LoadUint32x4(cv[0:4])
+	cv1 := archsimd.LoadUint32x4(cv[4:8])
+	d := makeRow3AVX(0, uint32(len(b)), flags|FlagChunkStart|FlagChunkEnd|FlagRoot)
+	a, bv, c, d := roundsRowAVX(cv0, cv1, archsimd.LoadUint32x4Array(&iv4), d, m0, m1, m2, m3)
+	a.Xor(c).ReshapeToUint8s().Store(out[0:16])
+	bv.Xor(d).ReshapeToUint8s().Store(out[16:32])
+	c.Xor(cv0).ReshapeToUint8s().Store(out[32:48])
+	d.Xor(cv1).ReshapeToUint8s().Store(out[48:64])
+}
+
+func sum256ChunkCVIntoAVX(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	if len(b) <= BlockSize {
+		sum256BlockCVIntoAVX(out, cv, b, flags)
+		return
+	}
+	a := archsimd.LoadUint32x4(cv[0:4])
+	bv := archsimd.LoadUint32x4(cv[4:8])
+	dStart := makeRow3AVX(0, BlockSize, flags|FlagChunkStart)
+	dMid := makeRow3AVX(0, BlockSize, flags)
+	dEnd := makeRow3AVX(0, BlockSize, flags|FlagChunkEnd|FlagRoot)
+	first := true
+
+	for len(b) >= BlockSize {
+		_ = b[63]
+		last := len(b) == BlockSize
+		c := archsimd.LoadUint32x4Array(&iv4)
+		var d archsimd.Uint32x4
+		if first {
+			d = dStart
+			first = false
+		} else if last {
+			d = dEnd
+		} else {
+			d = dMid
+		}
+		m0 := archsimd.LoadUint8x16(b[0:16]).ReshapeToUint32s()
+		m1 := archsimd.LoadUint8x16(b[16:32]).ReshapeToUint32s()
+		m2 := archsimd.LoadUint8x16(b[32:48]).ReshapeToUint32s()
+		m3 := archsimd.LoadUint8x16(b[48:64]).ReshapeToUint32s()
+		a, bv, c, d = roundsRowAVX(a, bv, c, d, m0, m1, m2, m3)
+		a = a.Xor(c)
+		bv = bv.Xor(d)
+		if last {
+			a.ReshapeToUint8s().Store(out[0:16])
+			bv.ReshapeToUint8s().Store(out[16:32])
+			return
+		}
+		b = b[BlockSize:]
+	}
+	sum256ChunkShortTailCVIntoAVX(out, a, bv, b, flags)
+}
+
+//go:noinline
+func sum256ChunkShortTailCVIntoAVX(out *[32]byte, a, bv archsimd.Uint32x4, b []byte, flags uint32) {
+	var pad [BlockSize]byte
+	copy(pad[:], b)
+	m0 := archsimd.LoadUint8x16(pad[0:16]).ReshapeToUint32s()
+	m1 := archsimd.LoadUint8x16(pad[16:32]).ReshapeToUint32s()
+	m2 := archsimd.LoadUint8x16(pad[32:48]).ReshapeToUint32s()
+	m3 := archsimd.LoadUint8x16(pad[48:64]).ReshapeToUint32s()
+	c := archsimd.LoadUint32x4Array(&iv4)
+	d := makeRow3AVX(0, uint32(len(b)), flags|FlagChunkEnd|FlagRoot)
+	a, bv, c, d = roundsRowAVX(a, bv, c, d, m0, m1, m2, m3)
+	a.Xor(c).ReshapeToUint8s().Store(out[0:16])
+	bv.Xor(d).ReshapeToUint8s().Store(out[16:32])
+}
+
+func compressCVBlockAVX(cv *[8]uint32, b []byte, flags uint32) (out [8]uint32) {
+	if len(b) != BlockSize {
+		return compressShortCVBlockAVX(cv, b, flags)
+	}
+	_ = b[63]
+	a := archsimd.LoadUint32x4(cv[0:4])
+	bv := archsimd.LoadUint32x4(cv[4:8])
+	c := archsimd.LoadUint32x4Array(&iv4)
+	d := makeRow3AVX(0, BlockSize, flags)
+	m0 := archsimd.LoadUint8x16(b[0:16]).ReshapeToUint32s()
+	m1 := archsimd.LoadUint8x16(b[16:32]).ReshapeToUint32s()
+	m2 := archsimd.LoadUint8x16(b[32:48]).ReshapeToUint32s()
+	m3 := archsimd.LoadUint8x16(b[48:64]).ReshapeToUint32s()
+	a, bv, c, d = roundsRowAVX(a, bv, c, d, m0, m1, m2, m3)
+	a.Xor(c).Store(out[0:4])
+	bv.Xor(d).Store(out[4:8])
+	return out
+}
+
+//go:noinline
+func compressShortCVBlockAVX(cv *[8]uint32, b []byte, flags uint32) (out [8]uint32) {
+	var pad [BlockSize]byte
+	copy(pad[:], b)
+	a := archsimd.LoadUint32x4(cv[0:4])
+	bv := archsimd.LoadUint32x4(cv[4:8])
+	c := archsimd.LoadUint32x4Array(&iv4)
+	d := makeRow3AVX(0, uint32(len(b)), flags)
+	m0 := archsimd.LoadUint8x16(pad[0:16]).ReshapeToUint32s()
+	m1 := archsimd.LoadUint8x16(pad[16:32]).ReshapeToUint32s()
+	m2 := archsimd.LoadUint8x16(pad[32:48]).ReshapeToUint32s()
+	m3 := archsimd.LoadUint8x16(pad[48:64]).ReshapeToUint32s()
+	a, bv, c, d = roundsRowAVX(a, bv, c, d, m0, m1, m2, m3)
+	a.Xor(c).Store(out[0:4])
+	bv.Xor(d).Store(out[4:8])
+	return out
+}
+
+func compressBlocksNAVX(dst []byte, n *Node) {
+	ctr := n.Counter
+	for len(dst) >= BlockSize {
+		sum512NodeCtrIntoAVX((*[BlockSize]byte)(dst[:BlockSize]), n, ctr)
+		dst = dst[BlockSize:]
+		ctr++
+	}
+	if len(dst) > 0 {
+		var tmp [BlockSize]byte
+		sum512NodeCtrIntoAVX(&tmp, n, ctr)
+		copy(dst, tmp[:])
+	}
 }
 
 func makeRow3AVX(counter uint64, blockLen, flags uint32) archsimd.Uint32x4 {
@@ -682,10 +900,14 @@ func sum512BlockIntoAVX(out *[64]byte, b []byte) {
 }
 
 func sum512NodeIntoAVX(out *[64]byte, n *Node) {
+	sum512NodeCtrIntoAVX(out, n, n.Counter)
+}
+
+func sum512NodeCtrIntoAVX(out *[64]byte, n *Node, ctr uint64) {
 	cv0 := archsimd.LoadUint32x4(n.CV[0:4])
 	cv1 := archsimd.LoadUint32x4(n.CV[4:8])
 	c := archsimd.LoadUint32x4Array(&iv4)
-	d := makeRow3AVX(n.Counter, n.BlockLen, n.Flags)
+	d := makeRow3AVX(ctr, n.BlockLen, n.Flags)
 	m0 := archsimd.LoadUint32x4(n.Block[0:4])
 	m1 := archsimd.LoadUint32x4(n.Block[4:8])
 	m2 := archsimd.LoadUint32x4(n.Block[8:12])
@@ -1035,6 +1257,151 @@ func compressChunks4DualPairAVX2WithScratch(cvs *[4][8]uint32, buf []byte, key *
 	b1.GetLo().Store(cvs[2][4:8])
 	a1.GetHi().Store(cvs[3][0:4])
 	b1.GetHi().Store(cvs[3][4:8])
+}
+
+func roundsRowPairAVX2(a, b, c, d, m0, m1, m2, m3 archsimd.Uint32x8) (archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8, archsimd.Uint32x8) {
+	r16 := archsimd.LoadInt8x32Array(&rot16Mask32)
+	r8 := archsimd.LoadInt8x32Array(&rot8Mask32)
+	m0, m1, m2, m3 = initMsgRowPairAVX2(m0, m1, m2, m3)
+
+	for r := range 7 {
+		a, b, c, d = gRowColPairAVX2(a, b, c, d, m0, m1, r16, r8)
+		a, b, c, d = gRowDiagPairAVX2(a, b, c, d, m2, m3, r16, r8)
+		if r < 6 {
+			m0, m1, m2, m3 = permuteMsgRowPairAVX2(m0, m1, m2, m3)
+		}
+	}
+	return a, b, c, d
+}
+
+func compressBlocks2AVX2(out *[2 * BlockSize]byte, n *Node, ctr uint64) {
+	cv0 := dup128To256(archsimd.LoadUint32x4(n.CV[0:4]))
+	cv1 := dup128To256(archsimd.LoadUint32x4(n.CV[4:8]))
+	c := archsimd.LoadUint32x8Array(&ivPair8)
+	var d archsimd.Uint32x8
+	d = d.SetLo(makeRow3AVX(ctr, n.BlockLen, n.Flags)).SetHi(makeRow3AVX(ctr+1, n.BlockLen, n.Flags))
+	m0 := dup128To256(archsimd.LoadUint32x4(n.Block[0:4]))
+	m1 := dup128To256(archsimd.LoadUint32x4(n.Block[4:8]))
+	m2 := dup128To256(archsimd.LoadUint32x4(n.Block[8:12]))
+	m3 := dup128To256(archsimd.LoadUint32x4(n.Block[12:16]))
+
+	a, b, c, d := roundsRowPairAVX2(cv0, cv1, c, d, m0, m1, m2, m3)
+	a = a.Xor(c)
+	b = b.Xor(d)
+	c = c.Xor(cv0)
+	d = d.Xor(cv1)
+
+	a.GetLo().ReshapeToUint8s().Store(out[0:16])
+	b.GetLo().ReshapeToUint8s().Store(out[16:32])
+	c.GetLo().ReshapeToUint8s().Store(out[32:48])
+	d.GetLo().ReshapeToUint8s().Store(out[48:64])
+	a.GetHi().ReshapeToUint8s().Store(out[64:80])
+	b.GetHi().ReshapeToUint8s().Store(out[80:96])
+	c.GetHi().ReshapeToUint8s().Store(out[96:112])
+	d.GetHi().ReshapeToUint8s().Store(out[112:128])
+}
+
+//go:noinline
+func storePartial16(dst []byte, w archsimd.Uint32x4) {
+	var tail [16]byte
+	w.ReshapeToUint8s().Store(tail[:])
+	copy(dst, tail[:])
+}
+
+// storePartialBlock128 writes the first len(dst) bytes (1 <= len(dst) < 64)
+// of the four 16-byte XMM words (w0..w3) into dst with zero XMM phi copies
+// (avoiding legacy non-VEX MOVUPS AVX-SSE stalls on 256-bit paths).
+func storePartialBlock128(dst []byte, w0, w1, w2, w3 archsimd.Uint32x4) {
+	if len(dst) < 16 {
+		storePartial16(dst, w0)
+		return
+	}
+	w0.ReshapeToUint8s().Store(dst[0:16])
+	if len(dst) == 16 {
+		return
+	}
+	if len(dst) < 32 {
+		storePartial16(dst[16:], w1)
+		return
+	}
+	w1.ReshapeToUint8s().Store(dst[16:32])
+	if len(dst) == 32 {
+		return
+	}
+	if len(dst) < 48 {
+		storePartial16(dst[32:], w2)
+		return
+	}
+	w2.ReshapeToUint8s().Store(dst[32:48])
+	if len(dst) > 48 {
+		storePartial16(dst[48:], w3)
+	}
+}
+
+func compressBlocks2TailAVX2(dst []byte, n *Node, ctr uint64) {
+	cv0 := dup128To256(archsimd.LoadUint32x4(n.CV[0:4]))
+	cv1 := dup128To256(archsimd.LoadUint32x4(n.CV[4:8]))
+	c := archsimd.LoadUint32x8Array(&ivPair8)
+	var d archsimd.Uint32x8
+	d = d.SetLo(makeRow3AVX(ctr, n.BlockLen, n.Flags)).SetHi(makeRow3AVX(ctr+1, n.BlockLen, n.Flags))
+	m0 := dup128To256(archsimd.LoadUint32x4(n.Block[0:4]))
+	m1 := dup128To256(archsimd.LoadUint32x4(n.Block[4:8]))
+	m2 := dup128To256(archsimd.LoadUint32x4(n.Block[8:12]))
+	m3 := dup128To256(archsimd.LoadUint32x4(n.Block[12:16]))
+
+	a, b, c, d := roundsRowPairAVX2(cv0, cv1, c, d, m0, m1, m2, m3)
+	a = a.Xor(c)
+	b = b.Xor(d)
+	c = c.Xor(cv0)
+	d = d.Xor(cv1)
+
+	a.GetLo().ReshapeToUint8s().Store(dst[0:16])
+	b.GetLo().ReshapeToUint8s().Store(dst[16:32])
+	c.GetLo().ReshapeToUint8s().Store(dst[32:48])
+	d.GetLo().ReshapeToUint8s().Store(dst[48:64])
+	storePartialBlock128(dst[64:], a.GetHi(), b.GetHi(), c.GetHi(), d.GetHi())
+}
+
+//go:noinline
+func compressBlocks8TailAVX2(dst []byte, n *Node, ctr uint64) {
+	var tmp [8 * BlockSize]byte
+	compressBlocksRunAVX2(tmp[:], &n.Block, &n.CV, ctr, n.BlockLen, n.Flags)
+	copy(dst, tmp[:])
+}
+
+func compressBlocksNAVX2(dst []byte, n *Node) {
+	ctr := n.Counter
+	if full := len(dst) &^ (8*BlockSize - 1); full > 0 {
+		compressBlocksRunAVX2(dst[:full], &n.Block, &n.CV, ctr, n.BlockLen, n.Flags)
+		dst = dst[full:]
+		ctr += uint64(full / BlockSize)
+	}
+	if len(dst) == 0 {
+		return
+	}
+	if len(dst) > 4*BlockSize {
+		compressBlocks8TailAVX2(dst, n, ctr)
+		return
+	}
+	for len(dst) >= 2*BlockSize {
+		compressBlocks2AVX2((*[2 * BlockSize]byte)(dst[:2*BlockSize]), n, ctr)
+		dst = dst[2*BlockSize:]
+		ctr += 2
+	}
+	if len(dst) == 0 {
+		return
+	}
+	if len(dst) <= BlockSize {
+		if len(dst) == BlockSize {
+			sum512NodeCtrIntoAVX((*[BlockSize]byte)(dst), n, ctr)
+		} else {
+			var tmp [BlockSize]byte
+			sum512NodeCtrIntoAVX(&tmp, n, ctr)
+			copy(dst, tmp[:])
+		}
+		return
+	}
+	compressBlocks2TailAVX2(dst, n, ctr)
 }
 
 func compressParentPair4AVX2(out *[2][8]uint32, in *[4][8]uint32, key *[8]uint32, flags uint32) {

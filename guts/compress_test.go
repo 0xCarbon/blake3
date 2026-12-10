@@ -1,7 +1,9 @@
 package guts
 
 import (
+	"bytes"
 	"fmt"
+	"math"
 	"math/bits"
 	"math/rand"
 	"testing"
@@ -268,6 +270,151 @@ func TestCompressEigentree(t *testing.T) {
 	}
 }
 
+func TestDirectCVPrimitives(t *testing.T) {
+	// Verify shared msgSchedule matches repeated BLAKE3 MSG_PERMUTATION across all 7 rounds.
+	perm := [16]uint8{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8}
+	cur := [16]uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	for r := range 7 {
+		if msgSchedule[r] != cur {
+			t.Fatalf("msgSchedule[%d] = %v, want %v", r, msgSchedule[r], cur)
+		}
+		var next [16]uint8
+		for i := range 16 {
+			next[i] = cur[perm[i]]
+		}
+		cur = next
+	}
+
+	r := rand.New(rand.NewSource(23))
+	var buf [ChunkSize]byte
+	r.Read(buf[:])
+
+	keys := [][8]uint32{IV}
+	for range 3 {
+		var k [8]uint32
+		for i := range k {
+			k[i] = r.Uint32()
+		}
+		keys = append(keys, k)
+	}
+	flagsList := []uint32{0, FlagKeyedHash, FlagDeriveKeyContext, FlagDeriveKeyMaterial}
+	blockLens := []int{0, 1, 31, 32, 63, 64}
+	chunkLens := []int{0, 1, 31, 32, 63, 64, 65, 96, 128, 192, 256, 512, 1000, 1023, 1024}
+
+	for ki, key := range keys {
+		for _, flags := range flagsList {
+			for _, n := range blockLens {
+				refNode := Node{
+					CV:       key,
+					Block:    PadBlock(buf[:n]),
+					Counter:  0,
+					BlockLen: uint32(n),
+					Flags:    flags | FlagChunkStart | FlagChunkEnd | FlagRoot,
+				}
+				refWords := CompressNode(refNode)
+				want64 := WordsToBytes(refWords)
+				var want32 [32]byte
+				copy(want32[:], want64[:32])
+
+				var got32 [32]byte
+				Sum256BlockCVInto(&got32, &key, buf[:n], flags)
+				if got32 != want32 {
+					t.Fatalf("Sum256BlockCVInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, got32, want32)
+				}
+
+				var got64 [64]byte
+				Sum512BlockCVInto(&got64, &key, buf[:n], flags)
+				if got64 != want64 {
+					t.Fatalf("Sum512BlockCVInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, got64, want64)
+				}
+
+				for _, exactFlags := range []uint32{
+					flags,
+					flags | FlagChunkStart,
+					flags | FlagChunkStart | FlagChunkEnd | FlagRoot,
+				} {
+					exactNode := Node{
+						CV:       key,
+						Block:    PadBlock(buf[:n]),
+						Counter:  0,
+						BlockLen: uint32(n),
+						Flags:    exactFlags,
+					}
+					wantCV := ChainingValue(exactNode)
+					gotCV := CompressCVBlock(&key, buf[:n], exactFlags)
+					if gotCV != wantCV {
+						t.Fatalf("CompressCVBlock(key=%d, flags=%d, len=%d): got %x, want %x", ki, exactFlags, n, gotCV, wantCV)
+					}
+				}
+			}
+
+			for _, n := range chunkLens {
+				refNode := compressChunk(buf[:n], &key, 0, flags)
+				refNode.Flags |= FlagRoot
+				want32 := CVToBytes(ChainingValue(refNode))
+				var got32 [32]byte
+				Sum256ChunkCVInto(&got32, &key, buf[:n], flags)
+				if got32 != want32 {
+					t.Fatalf("Sum256ChunkCVInto(key=%d, flags=%d, len=%d): got %x, want %x", ki, flags, n, got32, want32)
+				}
+			}
+		}
+	}
+}
+
+func TestCompressBlocksN(t *testing.T) {
+	r := rand.New(rand.NewSource(29))
+	lengths := []int{0, 1, 31, 32, 63, 64, 65, 96, 127, 128, 129, 192, 255, 256, 257, 320, 511, 512, 513, 768, 769, 1000, 1024, 1025, 1152, 2048, 2100}
+	counters := []uint64{0, 1, 7, math.MaxUint32 - 15, math.MaxUint32 - 3, math.MaxUint32, math.MaxUint64 - 5}
+
+	for _, ctr := range counters {
+		n := Node{
+			Counter:  ctr,
+			BlockLen: uint32(r.Intn(BlockSize + 1)),
+			Flags:    uint32(r.Intn(128)) | FlagRoot,
+		}
+		for i := range n.CV {
+			n.CV[i] = r.Uint32()
+		}
+		for i := range n.Block {
+			n.Block[i] = r.Uint32()
+		}
+
+		// Reference full stream via single-block CompressNode.
+		maxLen := 2100
+		maxBlocks := (maxLen + BlockSize - 1) / BlockSize
+		refStream := make([]byte, maxBlocks*BlockSize)
+		for blk := range maxBlocks {
+			bn := n
+			bn.Counter = ctr + uint64(blk)
+			w := WordsToBytes(CompressNode(bn))
+			copy(refStream[blk*BlockSize:], w[:])
+		}
+
+		for _, dstLen := range lengths {
+			// Guard bytes immediately after dst verify zero overflow on partial final blocks.
+			const sentinel = byte(0xA5)
+			backing := make([]byte, dstLen+16)
+			for i := dstLen; i < len(backing); i++ {
+				backing[i] = sentinel
+			}
+			origNode := n
+			CompressBlocksN(backing[:dstLen], &n)
+			if n != origNode {
+				t.Fatalf("CompressBlocksN mutated input Node")
+			}
+			if !bytes.Equal(backing[:dstLen], refStream[:dstLen]) {
+				t.Fatalf("CompressBlocksN(len=%d, ctr=%#x) output mismatch", dstLen, ctr)
+			}
+			for i := dstLen; i < len(backing); i++ {
+				if backing[i] != sentinel {
+					t.Fatalf("CompressBlocksN(len=%d, ctr=%#x) overflowed guard byte at +%d", dstLen, ctr, i-dstLen)
+				}
+			}
+		}
+	}
+}
+
 func BenchmarkCompressNode(b *testing.B) {
 	n := Node{BlockLen: BlockSize}
 	b.SetBytes(BlockSize)
@@ -308,6 +455,33 @@ func BenchmarkCompressBufferSizes(b *testing.B) {
 			b.SetBytes(int64(size))
 			for b.Loop() {
 				CompressBuffer(&buf, size, &IV, 0, 0)
+			}
+		})
+	}
+}
+
+func BenchmarkSum256BlockCVInto(b *testing.B) {
+	var in [BlockSize]byte
+	var out [32]byte
+	key := IV
+	for _, sz := range []int{32, 64} {
+		b.Run(fmt.Sprintf("%dB", sz), func(b *testing.B) {
+			b.SetBytes(int64(sz))
+			for b.Loop() {
+				Sum256BlockCVInto(&out, &key, in[:sz], FlagKeyedHash)
+			}
+		})
+	}
+}
+
+func BenchmarkCompressBlocksN(b *testing.B) {
+	n := Node{CV: IV, BlockLen: BlockSize, Flags: FlagChunkStart | FlagChunkEnd | FlagRoot}
+	var dst [1024]byte
+	for _, sz := range []int{64, 96, 128, 192, 256, 512, 1024} {
+		b.Run(fmt.Sprintf("%dB", sz), func(b *testing.B) {
+			b.SetBytes(int64(sz))
+			for b.Loop() {
+				CompressBlocksN(dst[:sz], &n)
 			}
 		})
 	}

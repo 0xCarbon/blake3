@@ -2,6 +2,18 @@ package guts
 
 import "encoding/binary"
 
+// msgSchedule holds the BLAKE3 7-round message word permutation table shared
+// across SIMD compression kernels.
+var msgSchedule = [7][16]uint8{
+	{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+	{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+	{3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+	{10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+	{12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+	{9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+	{11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+}
+
 // Each platform provides compressNode, which compresses a single node into a
 // 16-word output; compressChainingValue, which compresses a single node into
 // its 8-word chaining value; compressChunkBlocks, which compresses the leading
@@ -53,6 +65,20 @@ func Sum256BlockInto(out *[32]byte, b []byte) {
 	sum256BlockInto(out, b)
 }
 
+// Sum256BlockCVInto writes the 256-bit BLAKE3 digest of a single root block
+// (0 <= len(b) <= BlockSize) with arbitrary chaining value cv and domain flags
+// directly into out. FlagChunkStart|FlagChunkEnd|FlagRoot are ORed with flags.
+func Sum256BlockCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum256BlockCVInto(out, cv, b, flags)
+}
+
+// Sum512BlockCVInto writes the 512-bit BLAKE3 digest of a single root block
+// (0 <= len(b) <= BlockSize) with arbitrary chaining value cv and domain flags
+// directly into out. FlagChunkStart|FlagChunkEnd|FlagRoot are ORed with flags.
+func Sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum512BlockCVInto(out, cv, b, flags)
+}
+
 // Sum256Chunk computes the unkeyed 256-bit BLAKE3 digest of a single chunk
 // (len(b) <= ChunkSize) directly from bytes to bytes.
 func Sum256Chunk(b []byte) [32]byte {
@@ -63,6 +89,20 @@ func Sum256Chunk(b []byte) [32]byte {
 // (len(b) <= ChunkSize) directly into out, avoiding intermediate copies.
 func Sum256ChunkInto(out *[32]byte, b []byte) {
 	sum256ChunkInto(out, b)
+}
+
+// Sum256ChunkCVInto writes the 256-bit BLAKE3 digest of a single root chunk
+// (0 <= len(b) <= ChunkSize) with arbitrary chaining value cv and domain flags
+// directly into out.
+func Sum256ChunkCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum256ChunkCVInto(out, cv, b, flags)
+}
+
+// CompressCVBlock compresses a single byte block (0 <= len(b) <= BlockSize)
+// directly into an 8-word chaining value using counter 0 and the caller's exact
+// flags (no flags are implicitly added).
+func CompressCVBlock(cv *[8]uint32, b []byte, flags uint32) [8]uint32 {
+	return compressCVBlock(cv, b, flags)
 }
 
 // Sum256Slice computes the unkeyed 256-bit BLAKE3 digest of up to MaxSIMD
@@ -247,6 +287,16 @@ func CompressBlocksRun(dst []byte, n *Node) {
 		return
 	}
 	compressBlocksRun(dst, n)
+}
+
+// CompressBlocksN fills dst with arbitrary-length XOF output starting from
+// n.Counter, computing only the ceil(len(dst)/BlockSize) blocks needed without
+// overflowing dst or mutating n.
+func CompressBlocksN(dst []byte, n *Node) {
+	if len(dst) == 0 {
+		return
+	}
+	compressBlocksN(dst, n)
 }
 
 // mergeSubtrees merges numCVs chaining values, returning their root node.

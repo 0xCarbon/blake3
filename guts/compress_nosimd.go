@@ -18,12 +18,28 @@ func sum256BlockInto(out *[32]byte, b []byte) {
 	sum256BlockIntoGeneric(out, b)
 }
 
+func sum256BlockCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum256BlockCVIntoGeneric(out, cv, b, flags)
+}
+
+func sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum512BlockCVIntoGeneric(out, cv, b, flags)
+}
+
 func sum256Chunk(b []byte) [32]byte {
 	return sum256ChunkGeneric(b)
 }
 
 func sum256ChunkInto(out *[32]byte, b []byte) {
 	sum256ChunkIntoGeneric(out, b)
+}
+
+func sum256ChunkCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
+	sum256ChunkCVIntoGeneric(out, cv, b, flags)
+}
+
+func compressCVBlock(cv *[8]uint32, b []byte, flags uint32) [8]uint32 {
+	return compressCVBlockGeneric(cv, b, flags)
 }
 
 func sum256Parent(left, right *[8]uint32) [32]byte {
@@ -80,4 +96,8 @@ func compressBlocks(out *[MaxSIMD * BlockSize]byte, n Node) {
 
 func compressBlocksRun(dst []byte, n *Node) {
 	compressBlocksRunGeneric(dst, n)
+}
+
+func compressBlocksN(dst []byte, n *Node) {
+	compressBlocksNGeneric(dst, n)
 }
