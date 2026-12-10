@@ -141,9 +141,9 @@ EVEX/VEX machine code with zero unintended register spills:
   stragglers on heterogeneous ARM64 big.LITTLE and hybrid x86 CPUs;
   `writeRootOutput` bypasses stack-zeroing `OutputReader` for `> 64 B` outputs.
   `Hasher.ReadFrom` adaptively promotes its pooled read buffer from 256 KiB to
-  1 MiB after consecutive full reads, and `Hasher.WriteString` / `Sum256String`
-  engage pooled parallel staging at `>= 128 KiB` while keeping `<= 64 KiB`
-  strictly zero-alloc.
+  1 MiB and 4 MiB after consecutive full reads, and `Hasher.WriteString` /
+  `Sum256String` engage pooled parallel staging at `>= 128 KiB` while keeping
+  `<= 64 KiB` strictly zero-alloc.
 - **Slim `Hasher` and cache-line-aligned `TreeStack`.** `TreeStack.Stack` is
   padded to byte offset 64 so every pair of 32-byte CVs shares one 64-byte cache
   line without split loads, while `Hasher` stays under 3 KiB with lazy 16 KiB

@@ -41,8 +41,8 @@ the Go standard library.
   with lazy 16 KiB SIMD buffer) and implements `hash.Hash`, `hash.Cloner`,
   `encoding.BinaryMarshaler`, `encoding.BinaryUnmarshaler`,
   `encoding.BinaryAppender` (across unkeyed, keyed, and derive-key modes),
-  `io.StringWriter`, and `io.ReaderFrom` (adaptive 256 KiB → 1 MiB pooled
-  batches so `io.Copy` engages full multi-core SIMD hashing).
+  `io.StringWriter`, and `io.ReaderFrom` (adaptive 256 KiB → 1 MiB → 4 MiB
+  pooled batches so `io.Copy` engages full multi-core SIMD hashing).
 - **Allocation-disciplined & single-barrier multi-core parallelism.** Small and
   medium paths (`Sum256`/`Sum512`/`KeyedSum256`/`Sum256String` up to 64 KiB,
   `KeyDeriver.{Derive, Derive32, DeriveParts}`, `Write`, `WriteString`,

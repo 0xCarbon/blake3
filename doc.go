@@ -18,8 +18,8 @@
 //
 // [Hasher] implements [hash.Hash], [hash.Cloner], [encoding.BinaryMarshaler],
 // [encoding.BinaryUnmarshaler], [encoding.BinaryAppender], [io.StringWriter],
-// and [io.ReaderFrom] (adaptively promoting pooled 256 KiB → 1 MiB batches so
-// [io.Copy] engages full multi-core SIMD hashing).
+// and [io.ReaderFrom] (adaptively promoting pooled 256 KiB → 1 MiB → 4 MiB
+// batches so [io.Copy] engages full multi-core SIMD hashing).
 //
 // For BLAKE3 verified streaming (combined and outboard Merkle trees, zero-alloc
 // append encoders/verifiers, O(log N) random-access range proofs, and chunk
