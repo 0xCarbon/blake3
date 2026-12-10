@@ -237,6 +237,10 @@ func FuzzBaoUntrustedInput(f *testing.F) {
 	f.Add([]byte{}, []byte{}, int8(-1), uint64(0), uint64(0))
 	f.Add(ob, sample, int8(60), uint64(0), uint64(1024))
 
+	f.Add(forged[:], []byte{}, int8(53), uint64(0), uint64(0))
+	f.Add(maxHdr[:], []byte{}, int8(53), uint64(0), uint64(0))
+	f.Add(maxHdr[:], []byte{}, int8(30), uint64(0), uint64(0))
+
 	f.Fuzz(func(t *testing.T, enc, data []byte, groupRaw int8, offset, length uint64) {
 		if len(enc) > 40*1024 {
 			enc = enc[:40*1024]
@@ -245,9 +249,6 @@ func FuzzBaoUntrustedInput(f *testing.F) {
 			data = data[:40*1024]
 		}
 		group := int(groupRaw)
-		if group >= 5 && group <= 53 {
-			group = group % 5
-		}
 		root := blake3.Sum256(data)
 
 		// Untrusted inputs must never panic or OOM across any Bao verifier/decoder/planner.

@@ -185,7 +185,7 @@ func readAtFull(r io.ReaderAt, p []byte, off uint64) error {
 	if len(p) == 0 {
 		return nil
 	}
-	if off > math.MaxInt64 {
+	if off > math.MaxInt64 || uint64(len(p)) > math.MaxInt64-off {
 		return errInvalidSlice
 	}
 	n, err := r.ReadAt(p, int64(off))

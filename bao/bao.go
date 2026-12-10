@@ -423,17 +423,15 @@ func Encode(dst io.WriterAt, data io.Reader, dataLen int64, group int, outboard 
 		return [32]byte{}, errNegativeDataLen
 	}
 	uDataLen := uint64(dataLen)
-	if _, ok := encodedSizeU64(uDataLen, groupShift, outboard); !ok {
+	if uDataLen > 0 && data == nil {
+		return [32]byte{}, errNilDataReader
+	}
+	if sz, ok := encodedSizeU64(uDataLen, groupShift, outboard); !ok || sz > math.MaxInt64 {
 		return [32]byte{}, errInvalidSlice
 	}
 	pooled := ioBuf16Pool.Get().(*[ioBufTotalSize]byte)
 	defer ioBuf16Pool.Put(pooled)
-	var buf []byte
-	if groupSize <= ioBufDataSize {
-		buf = pooled[:ioBufDataSize]
-	} else {
-		buf = make([]byte, min(groupSize, uDataLen))
-	}
+	buf := pooled[:ioBufDataSize]
 	parentBuf := pooled[ioBufParentOff : ioBufParentOff+64]
 	hdr := pooled[ioBufHdrOff : ioBufHdrOff+8]
 	var out16 *([15*64 + core.MaxSIMD*core.ChunkSize]byte)
@@ -462,15 +460,48 @@ func Encode(dst io.WriterAt, data io.Reader, dataLen int64, group int, outboard 
 			return 0, [8]uint32{}
 		}
 		if bufLen <= groupSize {
-			g := read(buf[:bufLen])
+			if bufLen <= ioBufDataSize {
+				g := read(buf[:bufLen])
+				if err != nil {
+					return 0, [8]uint32{}
+				}
+				if !outboard && bufLen > 0 {
+					write(g, off)
+				}
+				n := compressGroup(g, counter)
+				counter += bufLen / core.ChunkSize
+				n.Flags |= flags
+				return 0, core.ChainingValue(n)
+			}
+			// Stream leaf groups larger than 16 KiB (group >= 5) incrementally
+			// via core.TreeStack so Encode stays O(1) memory for all groups 0..53.
+			ts := core.TreeStack{Key: core.IV}
+			rem := bufLen
+			writeOff := off
+			for rem > ioBufDataSize {
+				g := read(buf[:ioBufDataSize])
+				if err != nil {
+					return 0, [8]uint32{}
+				}
+				if !outboard {
+					write(g, writeOff)
+					writeOff += ioBufDataSize
+				}
+				n := core.CompressSlice(g, &core.IV, counter, 0)
+				ts.PushSubtree(core.ChainingValue(n), 4)
+				counter += core.MaxSIMD
+				rem -= ioBufDataSize
+			}
+			g := read(buf[:rem])
 			if err != nil {
 				return 0, [8]uint32{}
 			}
 			if !outboard {
-				write(g, off)
+				write(g, writeOff)
 			}
-			n := compressGroup(g, counter)
-			counter += bufLen / core.ChunkSize
+			n := core.CompressSlice(g, &core.IV, counter, 0)
+			counter += rem / core.ChunkSize
+			n = ts.MergeFinal(n)
 			n.Flags |= flags
 			return 0, core.ChainingValue(n)
 		}
@@ -681,6 +712,64 @@ func parseAndVerifySubtreeBuf(
 	return matchPreorderLevels(outboard, &lvls, 0, maxDepth, 0, groupSize, combined, &obPos)
 }
 
+// readLeafGroup reads exactly bufLen bytes from r, using pooled[:bufLen] with
+// zero allocations when bufLen <= len(pooled). For larger leaf groups
+// (group >= 5), it reads incrementally and grows *largeBuf only as bytes
+// actually arrive from r so an untrusted length header cannot trigger upfront
+// OOM or makeslice panics. Preserves io.ReadFull's io.EOF vs io.ErrUnexpectedEOF
+// semantics.
+func readLeafGroup(r io.Reader, pooled []byte, largeBuf *[]byte, bufLen uint64) ([]byte, error) {
+	if bufLen == 0 {
+		return pooled[:0], nil
+	}
+	if bufLen <= uint64(len(pooled)) {
+		_, err := io.ReadFull(r, pooled[:bufLen])
+		return pooled[:bufLen], err
+	}
+	if bufLen > math.MaxInt {
+		if _, err := io.ReadFull(r, pooled); err != nil {
+			return nil, err
+		}
+		return nil, errInvalidSlice
+	}
+	target := int(bufLen)
+	if cap(*largeBuf) >= target {
+		b := (*largeBuf)[:target]
+		_, err := io.ReadFull(r, b)
+		return b, err
+	}
+	// Probe the first 16 KiB into pooled so empty/short untrusted streams fail
+	// with zero heap allocations.
+	first := len(pooled)
+	if _, err := io.ReadFull(r, pooled[:first]); err != nil {
+		return nil, err
+	}
+	have := first
+	initCap := min(target, first*2)
+	b := make([]byte, have, initCap)
+	copy(b, pooled[:first])
+	for have < target {
+		chunk := min(target-have, max(have, first))
+		if cap(b) < have+chunk {
+			newCap := min(target, max(cap(b)*2, have+chunk))
+			nb := make([]byte, have, newCap)
+			copy(nb, b)
+			b = nb
+		}
+		b = b[:have+chunk]
+		n, err := io.ReadFull(r, b[have:])
+		have += n
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+	*largeBuf = b
+	return b, nil
+}
+
 // Decode reads content and tree data from the provided reader(s), and
 // streams the verified content to dst. It returns false if verification fails.
 // If the content and tree data are interleaved, outboard should be nil.
@@ -691,10 +780,14 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 	}
 	combined := outboard == nil
 	if combined {
+		if data == nil {
+			return false, errNilDataReader
+		}
 		outboard = data
 	}
 	pooled := ioBuf16Pool.Get().(*[ioBufTotalSize]byte)
 	defer ioBuf16Pool.Put(pooled)
+	buf := pooled[:ioBufDataSize]
 	parentBuf := pooled[ioBufParentOff : ioBufParentOff+64]
 	hdr := pooled[ioBufHdrOff : ioBufHdrOff+8]
 
@@ -723,13 +816,11 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 		return false, err
 	}
 	dataLen := binary.LittleEndian.Uint64(hdr)
-
-	var buf []byte
-	if groupSize <= ioBufDataSize {
-		buf = pooled[:ioBufDataSize]
-	} else {
-		buf = make([]byte, min(groupSize, dataLen))
+	if dataLen > 0 && data == nil {
+		return false, errNilDataReader
 	}
+
+	var largeBuf []byte
 
 	var enc16 *([15*64 + core.MaxSIMD*core.ChunkSize]byte)
 	if group == 0 && dataLen >= 16*core.ChunkSize {
@@ -959,7 +1050,11 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 						return false
 					}
 				}
-				err = rerr
+				if rerr == io.ErrUnexpectedEOF && n == nComplete*gSize {
+					err = io.EOF
+				} else {
+					err = rerr
+				}
 				return false
 			}
 		}
@@ -991,7 +1086,8 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 			return false
 		}
 		if bufLen <= groupSize {
-			g := read(data, buf[:bufLen])
+			var g []byte
+			g, err = readLeafGroup(data, buf, &largeBuf, bufLen)
 			if err != nil {
 				return false
 			}
@@ -999,10 +1095,10 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 			counter += bufLen / core.ChunkSize
 			n.Flags |= flags
 			valid := cv == core.ChainingValue(n)
-			if valid {
+			if valid && len(g) > 0 {
 				write(dst, g)
 			}
-			return valid
+			return valid && err == nil
 		}
 		if group < 4 && bufLen == 16*core.ChunkSize {
 			if group == 0 {
@@ -1524,6 +1620,9 @@ func ExtractSlice(dst io.Writer, data, outboard io.Reader, group int, offset uin
 	}
 	combinedEncoding := outboard == nil
 	if combinedEncoding {
+		if data == nil {
+			return errNilDataReader
+		}
 		outboard = data
 	}
 	// Not every io.Seeker can seek (os.Stdin cannot), so try an innocent seek
@@ -1542,28 +1641,37 @@ func ExtractSlice(dst io.Writer, data, outboard io.Reader, group int, offset uin
 		return err
 	}
 	dataLen := binary.LittleEndian.Uint64(hdr)
+	if dataLen > 0 && data == nil {
+		return errNilDataReader
+	}
 	effStart, effEnd, ok := effectiveSliceSpan(dataLen, offset, length)
 	if !ok {
+		return errInvalidSlice
+	}
+	if _, ok := encodedSizeU64(dataLen, groupShift, !combinedEncoding); !ok {
 		return errInvalidSlice
 	}
 	if _, err := dst.Write(hdr); err != nil {
 		return err
 	}
 
-	var buf []byte
-	if groupSize <= ioBufDataSize {
-		buf = pooled[:groupSize]
-	} else {
-		buf = make([]byte, min(groupSize, dataLen))
-	}
+	buf := pooled[:ioBufDataSize]
 
 	var err error
 	read := func(r io.Reader, n uint64, copyOut bool) {
-		if err == nil && n > 0 {
-			_, err = io.ReadFull(r, buf[:n])
-			if err == nil && copyOut {
-				_, err = dst.Write(buf[:n])
+		var copied uint64
+		for err == nil && n > 0 {
+			chunk := min(n, ioBufDataSize)
+			var m int
+			m, err = io.ReadFull(r, buf[:chunk])
+			if errors.Is(err, io.EOF) && copied > 0 {
+				err = io.ErrUnexpectedEOF
 			}
+			if err == nil && copyOut {
+				_, err = dst.Write(buf[:m])
+			}
+			copied += uint64(m)
+			n -= chunk
 		}
 	}
 	skip := func(n uint64) {
@@ -1605,12 +1713,16 @@ func ExtractSlice(dst io.Writer, data, outboard io.Reader, group int, offset uin
 // given offset and length, and streams verified content to dst. It returns
 // false if verification fails.
 func DecodeSlice(dst io.Writer, data io.Reader, group int, offset, length uint64, root [32]byte) (bool, error) {
+	if data == nil {
+		return false, errNilDataReader
+	}
 	groupSize, _, ok := validateGroup(group)
 	if !ok {
 		return false, errInvalidGroup
 	}
 	pooled := ioBuf16Pool.Get().(*[ioBufTotalSize]byte)
 	defer ioBuf16Pool.Put(pooled)
+	buf := pooled[:ioBufDataSize]
 	parentBuf := pooled[ioBufParentOff : ioBufParentOff+64]
 	hdr := pooled[ioBufHdrOff : ioBufHdrOff+8]
 
@@ -1624,18 +1736,15 @@ func DecodeSlice(dst io.Writer, data io.Reader, group int, offset, length uint64
 		return false, errInvalidSlice
 	}
 
-	var buf []byte
-	if groupSize <= ioBufDataSize {
-		buf = pooled[:groupSize]
-	} else {
-		buf = make([]byte, min(groupSize, dataLen))
-	}
+	var largeBuf []byte
 
 	read := func(n uint64) []byte {
-		if err == nil && n > 0 {
-			_, err = io.ReadFull(data, buf[:n])
+		if err != nil {
+			return nil
 		}
-		return buf[:n]
+		var g []byte
+		g, err = readLeafGroup(data, buf, &largeBuf, n)
+		return g
 	}
 	readParent := func(cv [8]uint32, flags uint32) (l, r [8]uint32, ok bool) {
 		if err == nil {
@@ -1679,7 +1788,7 @@ func DecodeSlice(dst io.Writer, data io.Reader, group int, offset, length uint64
 				}
 				write(p)
 			}
-			return valid
+			return valid && err == nil
 		}
 		l, r, ok := readParent(cv, flags)
 		if !ok {
