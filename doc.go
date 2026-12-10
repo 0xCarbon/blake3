@@ -30,7 +30,7 @@
 //
 // # Pure Go and SIMD
 //
-// The module requires Go 1.27.1 or newer and compiles with CGO_ENABLED=0,
+// The module requires Go 1.27.5 or newer and compiles with CGO_ENABLED=0,
 // zero unsafe code, and zero hand-written assembly. Building with
 // GOEXPERIMENT=simd enables hardware-accelerated pure-Go kernels via the
 // standard simd/archsimd package (AVX-512, AVX2, and AVX on amd64; NEON on

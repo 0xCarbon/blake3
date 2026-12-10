@@ -6,7 +6,7 @@ enforced.
 
 ## Layout
 
-One Go module, `github.com/0xCarbon/blake3`, requiring Go 1.27.1+,
+One Go module, `github.com/0xCarbon/blake3`, requiring Go 1.27.5+,
 `CGO_ENABLED=0`, zero external dependencies, zero `unsafe`, and zero
 hand-written assembly.
 

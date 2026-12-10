@@ -11,7 +11,7 @@ the Go standard library.
 - **Zero external dependencies.** No third-party modules (`go.mod` has no
   `require` directives), verified across 20 target configurations (including
   big-endian `linux/s390x`) by `make checkdeps`.
-- **100% pure Go — no assembly, no `cgo`, no `unsafe`.** Built for Go 1.27.1+
+- **100% pure Go — no assembly, no `cgo`, no `unsafe`.** Built for Go 1.27.5+
   with `CGO_ENABLED=0`. Hardware acceleration uses Go 1.27's standard
   `simd/archsimd` package behind `GOEXPERIMENT=simd` (AVX-512, AVX2, and AVX
   on `amd64`; NEON on `arm64`; SIMD128 on `wasm`), with a portable scalar
@@ -58,7 +58,7 @@ the Go standard library.
 go get github.com/0xCarbon/blake3
 ```
 
-Requires **Go 1.27.1** or newer.
+Requires **Go 1.27.5** or newer.
 
 To enable pure-Go SIMD acceleration (AVX-512/AVX2/AVX, NEON, WASM SIMD128),
 build with `GOEXPERIMENT=simd`:

@@ -6,7 +6,7 @@ optimizations, documentation, and cross-platform coverage.
 
 ## Setup
 
-You need **Go 1.27.1 or newer**. Every build uses `CGO_ENABLED=0`; the
+You need **Go 1.27.5 or newer**. Every build uses `CGO_ENABLED=0`; the
 [Makefile](Makefile) sets it automatically and runs both the SIMD profile
 (`GOEXPERIMENT=simd`) and the portable scalar profile (`GOEXPERIMENT=`).
 
