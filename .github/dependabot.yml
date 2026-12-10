@@ -11,3 +11,8 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      # astro check requires TypeScript 6 until Astro supports TypeScript 7.
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
