@@ -32,8 +32,10 @@ the Go standard library.
     `bao.VerifyChunkWithProof`).
   - Homomorphic multiset / Z-set hashing (`lthash.Hash16`, `lthash.Hash32`,
     `New16`/`New32`, `NewKeyed16`/`NewKeyed32`, O(1) `AddWeighted` /
-    `AddHashWeighted`, streaming `NewItemHasher`, variant-separated `Checksum`,
-    and secret-free 2056-byte binary serialization).
+    `AddHashWeighted`, parallel bulk `AddBatch` / `RemoveBatch` /
+    `AddWeightedBatch` with `WeightedItem` and `SetMaxThreads`, streaming
+    `NewItemHasher`, variant-separated `Checksum`, and secret-free 2056-byte
+    binary serialization).
 - **Go 1.27 stdlib interface parity & slim memory footprint.** `Hasher` is
   under 3 KiB (cache-line-aligned `core.TreeStack`, inline 1 KiB chunk buffer
   with lazy 16 KiB SIMD buffer) and implements `hash.Hash`, `hash.Cloner`,
@@ -190,8 +192,8 @@ Runnable examples are in [example_test.go](example_test.go),
 | --- | --- |
 | `github.com/0xCarbon/blake3` | High-level hashing (`Sum256`, `Sum256Into`, `Sum256String`, `Sum256Threads`, `Sum512`, `Sum512Threads`, `KeyedSum256`, `KeyedSum512`, `DeriveKey`, `KeyDeriver`, `Hasher`, `OutputReader`) |
 | `github.com/0xCarbon/blake3/bao` | BLAKE3 verified streaming (`Encode`, `EncodeBuf`, `EncodeAppend`, `Decode`, `VerifyBuf`, `ExtractSlice`, `ExtractSliceAt`, `SliceOutboardRanges`, `SliceDataRange`, `VerifySlice`, `VerifySliceAppend`, `VerifyChunk`, `VerifyChunkWithProof`, `Options`) |
-| `github.com/0xCarbon/blake3/lthash` | Homomorphic multiset hashing (`Hash16`, `Hash32`, `New16`, `New32`, `NewKeyed16`, `NewKeyed32`, `AddWeighted`, `AddHashWeighted`, `NewItemHasher`) |
-| `github.com/0xCarbon/blake3/core` | Exported low-level compression kernels, `Node`, `TreeStack`, and thread-capped parallel Merkle-tree / XOF primitives |
+| `github.com/0xCarbon/blake3/lthash` | Homomorphic multiset hashing (`Hash16`, `Hash32`, `New16`, `New32`, `NewKeyed16`, `NewKeyed32`, `AddWeighted`, `AddHashWeighted`, `AddBatch`, `RemoveBatch`, `AddWeightedBatch`, `WeightedItem`, `SetMaxThreads`, `NewItemHasher`) |
+| `github.com/0xCarbon/blake3/core` | Exported low-level compression kernels, direct key-byte loaders, fused XOF-accumulate (`CompressBlocksAcc`, `XOFAccOp`), `Node`, `TreeStack`, and thread-capped parallel Merkle-tree / XOF primitives |
 
 > **Why `core/` instead of `internal/`?** Go's `internal/` visibility rule
 > forbids external modules from importing internal packages. `core/` is
@@ -213,95 +215,99 @@ Compile-time interface assertions live in [doc.go](doc.go) and
 
 ## Performance
 
-Medians of 6 runs (`-benchtime=250ms -count=6`, Go 1.27.1, `CGO_ENABLED=0`) on
-dedicated quiet whole-machine `linux/amd64` (AMD Ryzen 9 7900X, 12C/24T Zen 4,
-load `0.75`) and `linux/arm64` (NVIDIA GB10, 20C: 10× Cortex-X925 +
-10× Cortex-A725, load `0.05`) hosts, comparing `blake3` (`GOEXPERIMENT=simd`
-and portable scalar `GOEXPERIMENT=`) against Go's standard library
-`crypto/sha256` (hardware SHA-NI / ARMv8 SHA2), plus `wasip1/wasm` SIMD128
-under `wasmtime 46.0.1`.
+Medians of 6 alternating runs (`-benchtime=250ms -count=6`, Go `1.27.5`,
+`CGO_ENABLED=0`) on dedicated quiet whole-machine `linux/amd64` (AMD Ryzen 9
+9950X, 16C/32T Zen 5, load `0.07`, `avx512f` + `sha_ni`), `linux/amd64` Zen 3
+AVX2 (AMD Ryzen 9 5900XT, 16C/32T), and `linux/arm64` (NVIDIA GB10, 20C:
+10× Cortex-X925 + 10× Cortex-A725, load `0.07`) hosts, comparing `blake3`
+(`GOEXPERIMENT=simd` and portable scalar `GOEXPERIMENT=`) against Go's standard
+library `crypto/sha256` (hardware SHA-NI / ARMv8 SHA2), plus `wasip1/wasm`
+SIMD128 under `wasmtime 46.0.1`.
 
-### `Sum256` vs `crypto/sha256` — `linux/amd64` (AMD Ryzen 9 7900X, Zen 4, 24 threads)
+### `Sum256` vs `crypto/sha256` — `linux/amd64` (AMD Ryzen 9 9950X, Zen 5, 16C/32T)
 
 | Size | BLAKE3 AVX-512 | BLAKE3 AVX2 (`cpu.avx512f=off`) | BLAKE3 Scalar | SHA-256 (SHA-NI) | AVX-512 vs SHA-NI |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 B | **36.1 ns** (1.77 GB/s) | 40.2 ns (1.59 GB/s) | 58.4 ns (1.10 GB/s) | 77.3 ns (827 MB/s) | **2.14×** |
-| 256 B | 161 ns (1.59 GB/s) | 170 ns (1.50 GB/s) | 228 ns (1.12 GB/s) | **145 ns** (1.77 GB/s) | 0.90× |
-| 1 KiB | 658 ns (1.56 GB/s) | 691 ns (1.48 GB/s) | 902 ns (1.14 GB/s) | **432 ns** (2.37 GB/s) | 0.66× |
-| 2 KiB | **734 ns** (2.79 GB/s) | 772 ns (2.65 GB/s) | — | 811 ns (2.52 GB/s) | **1.10×** |
-| 4 KiB | **952 ns** (4.30 GB/s) | 997 ns (4.11 GB/s) | 3.93 µs (1.04 GB/s) | 1.56 µs (2.62 GB/s) | **1.64×** |
-| 16 KiB | **2.08 µs** (7.87 GB/s) | 2.84 µs (5.77 GB/s) | 16.2 µs (1.01 GB/s) | 6.08 µs (2.69 GB/s) | **2.92×** |
-| 64 KiB | **7.76 µs** (8.45 GB/s) | 11.0 µs (5.95 GB/s) | 64.6 µs (1.01 GB/s) | 24.2 µs (2.71 GB/s) | **3.12×** |
-| 1 MiB | **47.0 µs** (22.3 GB/s) | 58.5 µs (17.9 GB/s) | 193 µs (5.45 GB/s) | 386 µs (2.72 GB/s) | **8.21×** |
-| 3 MiB (non-pow2) | **95.1 µs** (33.1 GB/s) | 109 µs (29.0 GB/s) | — | — | — |
-| 15 MiB (non-pow2) | **250 µs** (62.9 GB/s) | 345 µs (45.6 GB/s) | — | 5.80 ms (2.71 GB/s) | **23.2×** |
-| 16 MiB | **282 µs** (59.4 GB/s) | 352 µs (47.7 GB/s) | — | 6.20 ms (2.71 GB/s) | **22.0×** |
+| 64 B | **45.5 ns** (1.41 GB/s) | 58.0 ns (1.10 GB/s) | 49.0 ns (1.31 GB/s) | 73.8 ns (868 MB/s) | **1.62×** |
+| 256 B | 223 ns (1.15 GB/s) | 271 ns (943 MB/s) | 187 ns (1.37 GB/s) | **140 ns** (1.83 GB/s) | 0.63× |
+| 1 KiB | 933 ns (1.10 GB/s) | 1.12 µs (913 MB/s) | 739 ns (1.39 GB/s) | **412 ns** (2.48 GB/s) | 0.44× |
+| 2 KiB | 1.04 µs (1.97 GB/s) | — | — | **777 ns** (2.63 GB/s) | 0.75× |
+| 4 KiB | **1.09 µs** (3.78 GB/s) | 1.35 µs (3.03 GB/s) | 3.23 µs (1.27 GB/s) | 1.50 µs (2.72 GB/s) | **1.39×** |
+| 16 KiB | **1.60 µs** (10.25 GB/s) | 3.21 µs (5.11 GB/s) | 13.0 µs (1.26 GB/s) | 5.87 µs (2.79 GB/s) | **3.67×** |
+| 64 KiB | **5.39 µs** (12.16 GB/s) | 12.4 µs (5.27 GB/s) | 52.6 µs (1.25 GB/s) | 23.4 µs (2.80 GB/s) | **4.34×** |
+| 1 MiB | **35.6 µs** (29.45 GB/s) | 53.7 µs (19.53 GB/s) | 150 µs (6.97 GB/s) | 374 µs (2.80 GB/s) | **10.5×** |
+| 3 MiB (non-pow2) | **80.3 µs** (39.35 GB/s) | — | — | — | — |
+| 15 MiB (non-pow2) | **164 µs** (96.54 GB/s) | 244 µs (64.6 GB/s) | — | 5.61 ms (2.81 GB/s) | **34.3×** |
+| 16 MiB | **178 µs** (94.38 GB/s) | — | — | 5.97 ms (2.81 GB/s) | **33.5×** |
 
-All `Sum256` runs up to 64 KiB perform `0 allocs/op`. At 256 B–1 KiB (a single
-BLAKE3 chunk of 4–16 sequential chaining blocks), BLAKE3 has no cross-chunk
-parallelism against fixed-function SHA-NI silicon; from 2 KiB upward,
-multi-chunk SIMD and single-barrier multi-core tree parallelism overtake SHA-NI
-decisively (including non-power-of-2 inputs such as 3 MiB and 15 MiB).
+On Zen 3 AVX2 (AMD Ryzen 9 5900XT, 16C/32T), `Sum256` reaches `43.9 ns` at
+64 B (`2.02×` SHA-NI `88.6 ns`), `12.3 µs` (`5.33 GB/s`) at 64 KiB (`0 allocs`),
+`69.1 µs` (`15.2 GB/s`) at 1 MiB, and `302 µs` (`52.1 GB/s`) at 15 MiB.
+
+All `Sum256` runs up to 64 KiB perform `0 allocs/op` on every architecture. At
+256 B–1 KiB (a single BLAKE3 chunk of 4–16 sequential chaining blocks), BLAKE3
+has no cross-chunk parallelism against fixed-function SHA-NI silicon; from
+4 KiB upward, multi-chunk SIMD and single-barrier multi-core tree parallelism
+overtake SHA-NI decisively (including non-power-of-2 inputs such as 3 MiB and
+15 MiB).
 
 ### `Sum256` vs `crypto/sha256` — `linux/arm64` (NVIDIA GB10, 10× Cortex-X925 + 10× Cortex-A725)
 
 | Size | BLAKE3 NEON | BLAKE3 Scalar | SHA-256 (ARMv8 SHA2) | NEON vs Scalar | NEON vs SHA2 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 B | **58.9 ns** (1.09 GB/s) | 59.5 ns (1.08 GB/s) | 67.5 ns (948 MB/s) | 1.01× | **1.15×** |
-| 256 B | 249 ns (1.03 GB/s) | 228 ns (1.12 GB/s) | **145 ns** (1.77 GB/s) | 0.91× | 0.58× |
-| 1 KiB | 905 ns (1.13 GB/s) | 906 ns (1.13 GB/s) | **459 ns** (2.23 GB/s) | 1.00× | 0.51× |
-| 2 KiB | 1.89 µs (1.08 GB/s) | — | **880 ns** (2.33 GB/s) | — | 0.47× |
-| 4 KiB | 1.97 µs (2.08 GB/s) | 4.04 µs (1.01 GB/s) | **1.71 µs** (2.39 GB/s) | **2.05×** | 0.87× |
-| 16 KiB | 7.63 µs (2.15 GB/s) | 16.5 µs (993 MB/s) | **6.72 µs** (2.44 GB/s) | **2.16×** | 0.88× |
-| 64 KiB | 30.2 µs (2.17 GB/s) | 65.5 µs (1.00 GB/s) | **26.6 µs** (2.47 GB/s) | **2.17×** | 0.88× |
-| 1 MiB | **312 µs** (3.36 GB/s) | 510 µs (2.06 GB/s) | 426 µs (2.46 GB/s) | **1.63×** | **1.36×** |
-| 3 MiB (non-pow2) | **454 µs** (6.94 GB/s) | — | — | — | — |
-| 15 MiB (non-pow2) | **1.44 ms** (10.9 GB/s) | — | 6.42 ms (2.45 GB/s) | — | **4.46×** |
-| 16 MiB | **1.46 ms** (11.5 GB/s) | — | 6.83 ms (2.46 GB/s) | — | **4.67×** |
+| 64 B (`GOMAXPROCS=1`) | **58.8 ns** (1.09 GB/s) | 61.5 ns (1.04 GB/s) | 68.7 ns (931 MB/s) | 1.05× | **1.17×** |
+| 256 B | 252 ns (1.02 GB/s) | 226 ns (1.13 GB/s) | **145 ns** (1.76 GB/s) | 0.90× | 0.58× |
+| 1 KiB | 947 ns (1.08 GB/s) | 900 ns (1.14 GB/s) | **458 ns** (2.23 GB/s) | 0.95× | 0.48× |
+| 2 KiB | 1.86 µs (1.10 GB/s) | — | **875 ns** (2.34 GB/s) | — | 0.47× |
+| 4 KiB | 2.00 µs (2.04 GB/s) | 3.99 µs (1.03 GB/s) | **1.71 µs** (2.40 GB/s) | **1.99×** | 0.85× |
+| 16 KiB | 7.61 µs (2.15 GB/s) | 16.4 µs (997 MB/s) | **6.76 µs** (2.43 GB/s) | **2.16×** | 0.89× |
+| 64 KiB | 30.5 µs (2.15 GB/s) | 71.7 µs (915 MB/s) | **26.7 µs** (2.45 GB/s) | **2.35×** | 0.88× |
+| 1 MiB | **209 µs** (5.02 GB/s) | 355 µs (2.96 GB/s) | 424 µs (2.47 GB/s) | **1.70×** | **2.03×** |
+| 3 MiB (non-pow2) | **483 µs** (6.52 GB/s) | — | — | — | — |
+| 15 MiB (non-pow2) | **1.42 ms** (11.07 GB/s) | — | 6.43 ms (2.45 GB/s) | — | **4.53×** |
+| 16 MiB | **1.49 ms** (11.24 GB/s) | — | 6.89 ms (2.44 GB/s) | — | **4.61×** |
 
-### Streaming, `KeyDeriver`, XOF, `lthash`, and `bao`
+### Keyed MAC, `KeyDeriver`, XOF, `lthash`, and `bao`
 
-| Benchmark | AMD64 AVX-512 (Ryzen 9 7900X) | ARM64 NEON (NVIDIA GB10) |
-| --- | ---: | ---: |
-| `Sum256String/64` (no `unsafe`) | **37.5 ns** (1.71 GB/s, 0 allocs) | **60.2 ns** (1.06 GB/s, 0 allocs) |
-| `Sum256String/1MiB` (parallel) | **80.1 µs** (13.1 GB/s, 15 allocs) | **455 µs** (2.30 GB/s, 15 allocs) |
-| `ReadFrom` (`io.Copy`, 64 KiB) | **8.16 µs** (8.03 GB/s, 0 allocs) | **34.1 µs** (1.92 GB/s, 0 allocs) |
-| `ReadFrom` (`io.Copy`, 1 MiB) | **50.2 µs** (20.9 GB/s, 15 allocs) | **403 µs** (2.60 GB/s, 15 allocs) |
-| `KeyedSum256/64` (one-shot MAC) | **49.2 ns** (1.30 GB/s, 0 allocs) | **70.2 ns** (912 MB/s, 0 allocs) |
-| `DeriveKey` (64 B → 32 B) | **111 ns** (578 MB/s, 0 allocs) | **143 ns** (447 MB/s, 0 allocs) |
-| `KeyDeriver.Derive32` (64 B → 32 B) | **36.9 ns** (1.74 GB/s, 0 allocs) | **58.8 ns** (1.09 GB/s, 0 allocs) |
-| `KeyDeriver.Derive` (64 B → 96 B) | **70.9 ns** (1.35 GB/s, 0 allocs) | **145 ns** (663 MB/s, 0 allocs) |
-| `KeyDeriver.DeriveParts` (32 B+8 B → 32 B) | **54.6 ns** (733 MB/s, 0 allocs) | **66.3 ns** (604 MB/s, 0 allocs) |
-| `XOF/1024` | **136 ns** (7.53 GB/s, 0 allocs) | **458 ns** (2.24 GB/s, 0 allocs) |
-| `XOF/65536` | **6.88 µs** (9.53 GB/s, 0 allocs) | **30.3 µs** (2.17 GB/s, 0 allocs) |
-| `XOF/1MiB` | **46.6 µs** (22.5 GB/s, 15 allocs) | **300 µs** (3.50 GB/s, 15 allocs) |
-| `lthash.Hash16.Add` (SIMD vs scalar) | **309 ns** vs 2.02 µs (**6.5×**, 0 allocs) | **1.01 µs** vs 1.98 µs (**2.0×**, 0 allocs) |
-| `lthash.Hash16.AddWeighted` (SIMD vs scalar) | **295 ns** vs 2.17 µs (**7.4×**, 0 allocs) | **1.05 µs** vs 2.10 µs (**2.0×**, 0 allocs) |
-| `lthash.Hash16.Combine` (SIMD vs scalar) | **23.1 ns** vs 143 ns (**6.2×**, 0 allocs) | **28.1 ns** vs 124 ns (**4.4×**, 0 allocs) |
-| `lthash.Hash16.Checksum` (SIMD vs scalar) | **757 ns** vs 1.98 µs (**2.6×**, 0 allocs) | **1.87 µs** vs 2.00 µs (0 allocs) |
-| `bao.EncodeAppend/group=0/outboard/1MiB` | **53.3 µs** (19.7 GB/s, 15 allocs) | **345 µs** (3.04 GB/s, 15 allocs) |
-| `bao.EncodeAppend/group=4/outboard/1MiB` | **52.3 µs** (20.0 GB/s, 15 allocs) | **347 µs** (3.02 GB/s, 15 allocs) |
-| `bao.VerifyBuf/group=0/combined/1MiB` | **56.9 µs** (18.4 GB/s, 15 allocs) | **349 µs** (3.01 GB/s, 15 allocs) |
-| `bao.VerifyBuf/group=4/combined/1MiB` | **55.8 µs** (18.8 GB/s, 15 allocs) | **325 µs** (3.23 GB/s, 15 allocs) |
-| `bao.Decode/group=4/outboard/1MiB` | **143 µs** (7.35 GB/s, 2 allocs) | **526 µs** (1.99 GB/s, 2 allocs) |
-| `bao.ExtractSliceAt/outboard/bytes/4KiB` | **354 ns** (11.6 GB/s, 0 allocs) | **415 ns** (9.86 GB/s, 0 allocs) |
-| `bao.VerifyChunkWithProof/16KiB` | **2.67 µs** (6.14 GB/s, 0 allocs) | **8.36 µs** (1.96 GB/s, 0 allocs) |
-| `core.CompressSlice` (16 KiB) | **2.03 µs** (8.08 GB/s, 0 allocs) | **7.81 µs** (2.10 GB/s, 0 allocs) |
-| `core.CompressBlocks` (1 KiB XOF) | **146 ns** (7.04 GB/s, 0 allocs) | **481 ns** (2.13 GB/s, 0 allocs) |
+| Benchmark | AMD64 AVX-512 (Ryzen 9 9950X) | AMD64 AVX2 (Ryzen 9 5900XT) | ARM64 NEON (NVIDIA GB10) |
+| --- | ---: | ---: | ---: |
+| `KeyedSum256/64` (direct SIMD key load) | **46.3 ns** (1.38 GB/s, 0 allocs) | **46.1 ns** (1.39 GB/s, 0 allocs) | **60.5 ns** (1.06 GB/s, 0 allocs) |
+| `KeyedSum256/16KiB` | **1.59 µs** (10.34 GB/s, 0 allocs) | **3.25 µs** (5.04 GB/s, 0 allocs) | **7.88 µs** (2.08 GB/s, 0 allocs) |
+| `DeriveKey` (64 B → 32 B) | **147 ns** (436 MB/s, 0 allocs) | **135 ns** (473 MB/s, 0 allocs) | **150 ns** (426 MB/s, 0 allocs) |
+| `KeyDeriver.Derive32` (64 B → 32 B) | **46.1 ns** (1.39 GB/s, 0 allocs) | **46.7 ns** (1.37 GB/s, 0 allocs) | **62.3 ns** (1.03 GB/s, 0 allocs) |
+| `KeyDeriver.Derive` (64 B → 96 B) | **85.0 ns** (1.13 GB/s, 0 allocs) | **137 ns** (699 MB/s, 0 allocs) | **147 ns** (654 MB/s, 0 allocs) |
+| `KeyDeriver.DeriveParts` (32 B+8 B → 32 B) | **70.7 ns** (566 MB/s, 0 allocs) | **65.4 ns** (611 MB/s, 0 allocs) | **67.0 ns** (597 MB/s, 0 allocs) |
+| `XOF/1024` | **97.8 ns** (10.47 GB/s, 0 allocs) | **199 ns** (5.14 GB/s, 0 allocs) | **480 ns** (2.13 GB/s, 0 allocs) |
+| `XOF/65536` | **4.95 µs** (13.23 GB/s, 0 allocs) | **11.2 µs** (5.85 GB/s, 0 allocs) | **31.7 µs** (2.07 GB/s, 0 allocs) |
+| `XOF/1MiB` | **30.7 µs** (34.14 GB/s, 15 allocs) | **60.1 µs** (17.45 GB/s, 15 allocs) | **313 µs** (3.35 GB/s, 15 allocs) |
+| `lthash.Hash16.Add` (fused XOF vs scalar) | **205 ns** vs 1.59 µs (**7.8×**, 0 allocs) | **536 ns** vs 2.67 µs (**5.0×**, 0 allocs) | **1.01 µs** vs 1.92 µs (**1.9×**, 0 allocs) |
+| `lthash.Hash32.Add` (fused XOF vs scalar) | **206 ns** vs 1.57 µs (**7.6×**, 0 allocs) | **530 ns** vs 2.41 µs (**4.6×**, 0 allocs) | **954 ns** vs 1.90 µs (**2.0×**, 0 allocs) |
+| `lthash.Hash16.AddWeighted` (fused XOF) | **217 ns** vs 1.67 µs (**7.7×**, 0 allocs) | **556 ns** vs 2.64 µs (**4.8×**, 0 allocs) | **969 ns** vs 1.95 µs (**2.0×**, 0 allocs) |
+| `lthash.Hash16.Combine` (SIMD vs scalar) | **19.6 ns** vs 132 ns (**6.7×**, 0 allocs) | **30.5 ns** vs 188 ns (**6.2×**, 0 allocs) | **30.3 ns** vs 131 ns (**4.3×**, 0 allocs) |
+| `lthash.Hash16.AddBatch/4096` (parallel) | **134 µs** (**30.7M items/s**) | **213 µs** (**19.2M items/s**) | **660 µs** (**6.21M items/s**) |
+| `lthash.Hash32.AddBatch/4096` (parallel) | **121 µs** (**33.9M items/s**) | **218 µs** (**18.8M items/s**) | **671 µs** (**6.10M items/s**) |
+| `bao.EncodeAppend/group=0/outboard/1MiB` | **37.2 µs** (28.2 GB/s) | **88.2 µs** (11.9 GB/s) | **344 µs** (3.05 GB/s) |
+| `bao.VerifyBuf/group=4/outboard/1MiB` | **36.6 µs** (28.7 GB/s) | **77.3 µs** (13.6 GB/s) | **304 µs** (3.45 GB/s) |
+| `bao.VerifyChunk/1024` | **1.45 µs** (0 allocs) | **1.40 µs** (0 allocs) | **1.68 µs** (0 allocs) |
+| `bao.VerifyChunkWithProof/1024` / `16KiB` | **1.45 µs** / **1.95 µs** (0 allocs) | **1.42 µs** / **3.73 µs** (0 allocs) | **1.81 µs** / **8.18 µs** (0 allocs) |
+| `bao.VerifySliceAppend/1024` / `64KiB` | **1.48 µs** / **7.32 µs** (0 allocs) | **1.38 µs** / **14.2 µs** (0 allocs) | **1.68 µs** / **34.1 µs** (0 allocs) |
+| `bao.ExtractSliceAt/outboard/bytes/4KiB` | **152 ns** (26.9 GB/s, 0 allocs) | **261 ns** (15.7 GB/s, 0 allocs) | **225 ns** (18.2 GB/s, 0 allocs) |
 
 ### WebAssembly SIMD128 (`wasip1/wasm`, `wasmtime 46.0.1`, single-threaded)
 
-| Benchmark | WASM SIMD128 (`GOEXPERIMENT=simd`) |
-| --- | ---: |
-| `Sum256/4KiB` | **2.51 µs** (1.52 GiB/s, 0 allocs) |
-| `Sum256/16KiB` | **7.86 µs** (1.94 GiB/s, 0 allocs) |
-| `Sum256/64KiB` | **29.7 µs** (2.05 GiB/s, 0 allocs) |
-| `Sum256/1MiB` | **464 µs** (2.10 GiB/s, 0 allocs) |
-| `XOF/1024` | **586 ns** (1.63 GiB/s, 0 allocs) |
-| `bao.EncodeAppend/group=0/combined/16KiB` | **8.64 µs** (1.77 GiB/s, 0 allocs) |
-| `bao.VerifyBuf/group=0/combined/16KiB` | **8.91 µs** (1.71 GiB/s, 0 allocs) |
-| `lthash.Hash16.Add` (SIMD128 vs scalar) | **1.12 µs** vs 7.01 µs (**6.3×**, 0 allocs) |
-| `lthash.Hash32.Combine` (SIMD128 vs scalar) | **54.2 ns** vs 482 ns (**8.9×**, 0 allocs) |
+| Benchmark | WASM SIMD128 (`GOEXPERIMENT=simd`) | vs WASM Scalar |
+| --- | ---: | ---: |
+| `Sum256/4KiB` | **2.64 µs** (1.45 GiB/s, 0 allocs) | **5.9×** |
+| `Sum256/16KiB` | **8.12 µs** (1.88 GiB/s, 0 allocs) | **7.4×** |
+| `Sum256/64KiB` | **30.6 µs** (2.00 GiB/s, 0 allocs) | **10.7×** |
+| `Sum256/1MiB` | **474 µs** (2.06 GiB/s, 0 allocs) | **10.7×** |
+| `XOF/1024` | **603 ns** (1.58 GiB/s, 0 allocs) | — |
+| `bao.EncodeAppend/group=0/outboard/16KiB` | **8.23 µs** (1.85 GiB/s, 0 allocs) | — |
+| `bao.VerifyBuf/group=0/outboard/16KiB` | **8.30 µs** (1.84 GiB/s, 0 allocs) | — |
+| `bao.VerifySliceAppend/64KiB` | **36.8 µs** (1.66 GiB/s, 0 allocs) | — |
+| `lthash.Hash16.Add` (fused SIMD128 XOF) | **1.14 µs** (0 allocs) | **7.2×** (scalar: 8.19 µs) |
+| `lthash.Hash32.Add` (fused SIMD128 XOF) | **1.12 µs** (0 allocs) | **7.5×** (scalar: 8.39 µs) |
+| `lthash.Hash32.Combine` | **54.6 ns** (0 allocs) | **9.7×** (scalar: 528 ns) |
 
 To reproduce benchmarks on your machine:
 
