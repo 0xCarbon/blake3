@@ -26,10 +26,6 @@ func compressChainingValue(cv *[8]uint32, block *[16]uint32, counter uint64, blo
 	return compressChainingValueGeneric(cv, block, counter, blockLen, flags)
 }
 
-func sum256Block(b []byte) [32]byte {
-	return sum256BlockGeneric(b)
-}
-
 func sum256BlockInto(out *[32]byte, b []byte) {
 	sum256BlockIntoGeneric(out, b)
 }
@@ -40,10 +36,6 @@ func sum256BlockCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
 
 func sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
 	sum512BlockCVIntoGeneric(out, cv, b, flags)
-}
-
-func sum256Chunk(b []byte) [32]byte {
-	return sum256ChunkGeneric(b)
 }
 
 func sum256ChunkInto(out *[32]byte, b []byte) {
@@ -80,7 +72,9 @@ func compressChunkBlocks(cv *[8]uint32, blocks []byte, counter uint64, flags uin
 
 func sum256Slice(b []byte) [32]byte {
 	if len(b) <= ChunkSize {
-		return sum256ChunkGeneric(b)
+		var out [32]byte
+		sum256ChunkIntoGeneric(&out, b)
+		return out
 	}
 	if len(b) == MaxSIMD*ChunkSize {
 		return sum256FullBuffer4Way(b)

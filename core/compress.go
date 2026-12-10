@@ -47,18 +47,6 @@ func ChainingValue(n Node) [8]uint32 {
 	return compressChainingValue(&n.CV, &n.Block, n.Counter, n.BlockLen, n.Flags)
 }
 
-// CompressCV compresses a node specified by its fields and returns the first 8
-// output words. It is equivalent to ChainingValue, but avoids constructing a Node.
-func CompressCV(cv *[8]uint32, block *[16]uint32, counter uint64, blockLen uint32, flags uint32) [8]uint32 {
-	return compressChainingValue(cv, block, counter, blockLen, flags)
-}
-
-// Sum256Block computes the unkeyed 256-bit BLAKE3 digest of a single block
-// (len(b) <= BlockSize) directly from bytes to bytes.
-func Sum256Block(b []byte) [32]byte {
-	return sum256Block(b)
-}
-
 // Sum256BlockInto writes the unkeyed 256-bit BLAKE3 digest of a single block
 // (len(b) <= BlockSize) directly into out, avoiding intermediate copies.
 func Sum256BlockInto(out *[32]byte, b []byte) {
@@ -77,12 +65,6 @@ func Sum256BlockCVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32) {
 // directly into out. FlagChunkStart|FlagChunkEnd|FlagRoot are ORed with flags.
 func Sum512BlockCVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32) {
 	sum512BlockCVInto(out, cv, b, flags)
-}
-
-// Sum256Chunk computes the unkeyed 256-bit BLAKE3 digest of a single chunk
-// (len(b) <= ChunkSize) directly from bytes to bytes.
-func Sum256Chunk(b []byte) [32]byte {
-	return sum256Chunk(b)
 }
 
 // Sum256ChunkInto writes the unkeyed 256-bit BLAKE3 digest of a single chunk
@@ -136,7 +118,9 @@ func Sum512Node(n *Node) (out [64]byte) {
 
 func sum256SliceDefault(b []byte) [32]byte {
 	if len(b) <= ChunkSize {
-		return sum256Chunk(b)
+		var out [32]byte
+		sum256ChunkInto(&out, b)
+		return out
 	}
 	var cvs [MaxSIMD][8]uint32
 	numChunks := uint64(len(b) / ChunkSize)
@@ -159,8 +143,7 @@ func sum256SliceDefault(b []byte) [32]byte {
 func compressFullBuffersRangeDefault(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32) {
 	const bufsize = MaxSIMD * ChunkSize
 	for i := range cvs {
-		b := (*[bufsize]byte)(buf[i*bufsize:])
-		cvs[i] = ChainingValue(CompressBuffer(b, bufsize, key, counter+uint64(i)*MaxSIMD, flags))
+		cvs[i] = ChainingValue(CompressSlice(buf[i*bufsize:(i+1)*bufsize], key, counter+uint64(i)*MaxSIMD, flags))
 	}
 }
 
@@ -247,12 +230,6 @@ func CompressChunks(cvs *[MaxSIMD][8]uint32, buf []byte, n int, key *[8]uint32, 
 // Caller must ensure 1 <= n <= MaxSIMD/2.
 func CompressParents(cvs *[MaxSIMD][8]uint32, n int, key *[8]uint32, flags uint32) {
 	compressParents(cvs, n, key, flags)
-}
-
-// CompressBuffer compresses up to MaxSIMD chunks in parallel and returns their
-// root node.
-func CompressBuffer(buf *[MaxSIMD * ChunkSize]byte, buflen int, key *[8]uint32, counter uint64, flags uint32) Node {
-	return CompressSlice(buf[:buflen], key, counter, flags)
 }
 
 func compressChunk(chunk []byte, key *[8]uint32, counter uint64, flags uint32) Node {

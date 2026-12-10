@@ -11,9 +11,9 @@ You need **Go 1.27.5 or newer**. Every build uses `CGO_ENABLED=0`; the
 (`GOEXPERIMENT=simd`) and the portable scalar profile (`GOEXPERIMENT=`).
 
 ```sh
-make check   # go vet, gofmt -s, checkdeps, and go test in both profiles
+make check   # fmt-check, modernize-check, golangci-lint v2, vet, docs-check, check-deps, and test (both profiles)
 make race    # go test -race in both profiles
-make lint    # go vet, gofmt -s, and go fix -diff in both profiles
+make ci      # check, race, and 22-target cross-check
 make bench   # run benchmarks with -benchmem
 ```
 
@@ -26,9 +26,9 @@ Run `make check` and `make race` locally before opening a pull request.
   across every shipped `GOOS`/`GOARCH` and both build profiles.
 - **Pure Go only — no `unsafe`, `cgo`, or assembly.** Hardware acceleration
   uses Go 1.27's standard `simd/archsimd` package strictly inside
-  `core/*_simd.go` files guarded by `//go:build goexperiment.simd`, each with
-  a portable scalar fallback in `core/compress_generic.go` and
-  `core/compress_nosimd.go`.
+  `core/*_simd.go` and `lthash/*_simd.go` files guarded by
+  `//go:build goexperiment.simd`, each with a portable scalar fallback in
+  `*_generic.go` and `*_nosimd.go`.
 - **SIMD and scalar parity.** Both `GOEXPERIMENT=simd` and `GOEXPERIMENT=`
   must compile cleanly and produce bit-identical results across all tests
   and target architectures (`amd64`, `arm64`, `386`, `riscv64`, `wasm`).

@@ -42,21 +42,23 @@ func TestAMD64DispatchTiers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			haveAVX, haveAVX2, haveAVX512 = tc.avx, tc.avx2, tc.avx512
 
-			// Sum256Block across all lengths 0..64.
+			// Sum256BlockInto across all lengths 0..64.
 			for n := 0; n <= BlockSize; n++ {
-				got := sum256Block(buf[:n])
-				want := sum256BlockGeneric(buf[:n])
+				var got, want [32]byte
+				Sum256BlockInto(&got, buf[:n])
+				sum256BlockIntoGeneric(&want, buf[:n])
 				if got != want {
-					t.Fatalf("sum256Block(len=%d): got %x, want %x", n, got, want)
+					t.Fatalf("Sum256BlockInto(len=%d): got %x, want %x", n, got, want)
 				}
 			}
 
-			// Sum256Chunk across all lengths 0..1024.
+			// Sum256ChunkInto across all lengths 0..1024.
 			for n := 0; n <= ChunkSize; n++ {
-				got := sum256Chunk(buf[:n])
-				want := sum256ChunkGeneric(buf[:n])
+				var got, want [32]byte
+				Sum256ChunkInto(&got, buf[:n])
+				sum256ChunkIntoGeneric(&want, buf[:n])
 				if got != want {
-					t.Fatalf("sum256Chunk(len=%d): got %x, want %x", n, got, want)
+					t.Fatalf("Sum256ChunkInto(len=%d): got %x, want %x", n, got, want)
 				}
 			}
 
@@ -114,7 +116,7 @@ func TestAMD64DispatchTiers(t *testing.T) {
 				t.Fatalf("CompressSubtree16 root mismatch")
 			}
 
-			// CompressEigentree across serial (32 KiB, 64 KiB) and parallel (128 KiB, 512 KiB) sizes,
+			// CompressTree / CompressRoot across serial (32 KiB, 64 KiB) and parallel (128 KiB, 512 KiB) sizes,
 			// plus compressFullBuffersRange across 1..7 buffers to cover 4-buf, 2-buf, and 1-buf paths.
 			for _, numBufs := range []int{1, 2, 3, 4, 5, 6, 7} {
 				big := make([]byte, numBufs*MaxSIMD*ChunkSize)
@@ -136,13 +138,21 @@ func TestAMD64DispatchTiers(t *testing.T) {
 				for i := range big {
 					big[i] = byte(i*13 + 5)
 				}
-				gotNode := CompressEigentree(big, &key, 16, FlagKeyedHash)
+				gotNode := CompressTree(big, &key, 16, FlagKeyedHash, 0)
 				gotCV := ChainingValue(gotNode)
 				refCVs := make([][8]uint32, numBufs)
 				compressFullBuffersRangeDefault(refCVs, big, &key, 16, FlagKeyedHash)
 				wantCV := ChainingValue(MergeEigentree(refCVs, &key, FlagKeyedHash))
 				if gotCV != wantCV {
-					t.Fatalf("CompressEigentree(numBufs=%d) mismatch", numBufs)
+					t.Fatalf("CompressTree(numBufs=%d) mismatch", numBufs)
+				}
+				gotRoot := CompressRoot(big, &key, FlagKeyedHash, 0)
+				refRootCVs := make([][8]uint32, numBufs)
+				compressFullBuffersRangeDefault(refRootCVs, big, &key, 0, FlagKeyedHash)
+				wantRootNode := MergeEigentree(refRootCVs, &key, FlagKeyedHash)
+				wantRootNode.Flags |= FlagRoot
+				if gotRoot != wantRootNode {
+					t.Fatalf("CompressRoot(numBufs=%d) mismatch", numBufs)
 				}
 			}
 

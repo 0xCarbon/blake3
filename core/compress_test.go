@@ -22,7 +22,7 @@ func refRoot(b []byte, key *[8]uint32, counter uint64, flags uint32) Node {
 	return ParentNode(l, r, key, flags)
 }
 
-func TestCompressBuffer(t *testing.T) {
+func TestCompressSlice(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
 	var buf [MaxSIMD * ChunkSize]byte
 	r.Read(buf[:])
@@ -37,7 +37,7 @@ func TestCompressBuffer(t *testing.T) {
 				if buflen < 0 || buflen > len(buf) {
 					continue
 				}
-				got := CompressBuffer(&buf, buflen, &key, counter, FlagKeyedHash)
+				got := CompressSlice(buf[:buflen], &key, counter, FlagKeyedHash)
 				exp := refRoot(buf[:buflen], &key, counter, FlagKeyedHash)
 				if got != exp {
 					t.Fatalf("counter %#x, buflen %v:\ngot  %x\nwant %x", counter, buflen, got, exp)
@@ -126,11 +126,8 @@ func TestSum256FastPaths(t *testing.T) {
 	r.Read(buf[:])
 
 	for n := 0; n <= BlockSize; n++ {
-		want := sum256BlockGeneric(buf[:n])
-		if got := Sum256Block(buf[:n]); got != want {
-			t.Fatalf("Sum256Block(len=%d): got %x, want %x", n, got, want)
-		}
-		var gotInto [32]byte
+		var want, gotInto [32]byte
+		sum256BlockIntoGeneric(&want, buf[:n])
 		Sum256BlockInto(&gotInto, buf[:n])
 		if gotInto != want {
 			t.Fatalf("Sum256BlockInto(len=%d): got %x, want %x", n, gotInto, want)
@@ -138,11 +135,8 @@ func TestSum256FastPaths(t *testing.T) {
 	}
 
 	for _, n := range []int{0, 1, 63, 64, 65, 128, 255, 256, 512, 1023, 1024} {
-		want := sum256ChunkGeneric(buf[:n])
-		if got := Sum256Chunk(buf[:n]); got != want {
-			t.Fatalf("Sum256Chunk(len=%d): got %x, want %x", n, got, want)
-		}
-		var gotInto [32]byte
+		var want, gotInto [32]byte
+		sum256ChunkIntoGeneric(&want, buf[:n])
 		Sum256ChunkInto(&gotInto, buf[:n])
 		if gotInto != want {
 			t.Fatalf("Sum256ChunkInto(len=%d): got %x, want %x", n, gotInto, want)
@@ -246,12 +240,12 @@ func TestCompressSubtree16Combined(t *testing.T) {
 			}
 		}
 	}
-	if defNode, gotNode := compressBufferFullDefault(&raw, &IV, 16, 0), CompressBuffer(&raw, len(raw), &IV, 16, 0); defNode != gotNode {
+	if defNode, gotNode := compressBufferFullDefault(&raw, &IV, 16, 0), CompressSlice(raw[:], &IV, 16, 0); defNode != gotNode {
 		t.Fatal("compressBufferFullDefault mismatch")
 	}
 }
 
-func TestCompressEigentree(t *testing.T) {
+func TestCompressTreeAndRoot(t *testing.T) {
 	r := rand.New(rand.NewSource(11))
 	var key [8]uint32
 	for i := range key {
@@ -260,12 +254,23 @@ func TestCompressEigentree(t *testing.T) {
 	for _, numBufs := range []int{2, 4, 8, 16, 32} {
 		data := make([]byte, numBufs*MaxSIMD*ChunkSize)
 		r.Read(data)
-		got := ChainingValue(CompressEigentree(data, &key, 32, FlagKeyedHash))
 		refCVs := make([][8]uint32, numBufs)
 		compressFullBuffersRangeDefault(refCVs, data, &key, 32, FlagKeyedHash)
 		want := ChainingValue(MergeEigentree(refCVs, &key, FlagKeyedHash))
-		if got != want {
-			t.Fatalf("CompressEigentree(numBufs=%d): got %x, want %x", numBufs, got, want)
+		for _, mt := range []int{0, 1} {
+			got := ChainingValue(CompressTree(data, &key, 32, FlagKeyedHash, mt))
+			if got != want {
+				t.Fatalf("CompressTree(numBufs=%d, mt=%d): got %x, want %x", numBufs, mt, got, want)
+			}
+		}
+		refRootCVs := make([][8]uint32, numBufs)
+		compressFullBuffersRangeDefault(refRootCVs, data, &key, 0, FlagKeyedHash)
+		wantRootNode := MergeEigentree(refRootCVs, &key, FlagKeyedHash)
+		wantRootNode.Flags |= FlagRoot
+		for _, mt := range []int{0, 1} {
+			if gotRoot := CompressRoot(data, &key, FlagKeyedHash, mt); gotRoot != wantRootNode {
+				t.Fatalf("CompressRoot(numBufs=%d, mt=%d) mismatch", numBufs, mt)
+			}
 		}
 	}
 }
@@ -423,11 +428,11 @@ func BenchmarkCompressNode(b *testing.B) {
 	}
 }
 
-func BenchmarkCompressBuffer(b *testing.B) {
+func BenchmarkCompressSlice(b *testing.B) {
 	var buf [MaxSIMD * ChunkSize]byte
 	b.SetBytes(int64(len(buf)))
 	for b.Loop() {
-		CompressBuffer(&buf, len(buf), &IV, 0, 0)
+		CompressSlice(buf[:], &IV, 0, 0)
 	}
 }
 
@@ -440,21 +445,21 @@ func BenchmarkCompressBlocks(b *testing.B) {
 }
 
 func BenchmarkCompressChunk(b *testing.B) {
-	var buf [MaxSIMD * ChunkSize]byte
+	var buf [ChunkSize]byte
 	b.SetBytes(ChunkSize)
 	for b.Loop() {
-		CompressBuffer(&buf, ChunkSize, &IV, 0, 0)
+		CompressChunk(buf[:], &IV, 0, 0)
 	}
 }
 
-func BenchmarkCompressBufferSizes(b *testing.B) {
+func BenchmarkCompressSliceSizes(b *testing.B) {
 	var buf [MaxSIMD * ChunkSize]byte
 	for _, chunks := range []int{2, 4, 8, 16} {
 		size := chunks * ChunkSize
 		b.Run(fmt.Sprintf("%02dchunks", chunks), func(b *testing.B) {
 			b.SetBytes(int64(size))
 			for b.Loop() {
-				CompressBuffer(&buf, size, &IV, 0, 0)
+				CompressSlice(buf[:size], &IV, 0, 0)
 			}
 		})
 	}

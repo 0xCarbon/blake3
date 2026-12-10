@@ -86,7 +86,7 @@ func (h *Hasher) Write(p []byte) (int, error) {
 		if h.buflen < simdBufSize {
 			return lenp, nil
 		}
-		node := core.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+		node := core.CompressSlice(h.bigBuf[:], &h.tree.Key, h.tree.Counter, h.tree.Flags)
 		h.buflen = 0
 		if len(p) == 0 {
 			h.last, h.haveLast = node, true
@@ -101,9 +101,9 @@ func (h *Hasher) Write(p []byte) (int, error) {
 		p = p[len(full):]
 		if len(p) == 0 {
 			// p ends on a buffer boundary
-			final := (*[simdBufSize]byte)(full[len(full)-simdBufSize:])
+			final := full[len(full)-simdBufSize:]
 			h.tree.PushBuffersThreads(full[:len(full)-simdBufSize], int(h.maxThreads))
-			h.last = core.CompressBuffer(final, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+			h.last = core.CompressSlice(final, &h.tree.Key, h.tree.Counter, h.tree.Flags)
 			h.haveLast = true
 			return lenp, nil
 		}
@@ -153,7 +153,7 @@ func (h *Hasher) WriteString(s string) (int, error) {
 		if h.buflen < simdBufSize {
 			return lens, nil
 		}
-		node := core.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+		node := core.CompressSlice(h.bigBuf[:], &h.tree.Key, h.tree.Counter, h.tree.Flags)
 		h.buflen = 0
 		if len(s) == 0 {
 			h.last, h.haveLast = node, true
@@ -181,7 +181,7 @@ func (h *Hasher) WriteString(s string) (int, error) {
 		if h.buflen < simdBufSize {
 			return lens, nil
 		}
-		node := core.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+		node := core.CompressSlice(h.bigBuf[:], &h.tree.Key, h.tree.Counter, h.tree.Flags)
 		h.buflen = 0
 		if len(s) == 0 {
 			h.last, h.haveLast = node, true
@@ -201,8 +201,7 @@ func (h *Hasher) writeStringParallel(s string) {
 		s = s[chunkLen:]
 		if len(s) == 0 {
 			h.tree.PushBuffersThreads(stage[:chunkLen-simdBufSize], int(h.maxThreads))
-			final := (*[simdBufSize]byte)(stage[chunkLen-simdBufSize:])
-			h.last = core.CompressBuffer(final, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+			h.last = core.CompressSlice(stage[chunkLen-simdBufSize:chunkLen], &h.tree.Key, h.tree.Counter, h.tree.Flags)
 			h.haveLast = true
 			putStagingBuf(b256, b1M, b4M)
 			return
@@ -478,7 +477,7 @@ func sum256StringLarge(out *[32]byte, s string) {
 	ts := core.TreeStack{Key: core.IV}
 	for len(s) > simdBufSize {
 		copy(buf[:], s[:simdBufSize])
-		cv := core.ChainingValue(core.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, 0))
+		cv := core.ChainingValue(core.CompressSlice(buf[:], &ts.Key, ts.Counter, 0))
 		ts.PushSubtree(cv, 4)
 		s = s[simdBufSize:]
 	}

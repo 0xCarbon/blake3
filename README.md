@@ -286,7 +286,7 @@ decisively (including non-power-of-2 inputs such as 3 MiB and 15 MiB).
 | `bao.Decode/group=4/outboard/1MiB` | **143 µs** (7.35 GB/s, 2 allocs) | **526 µs** (1.99 GB/s, 2 allocs) |
 | `bao.ExtractSliceAt/outboard/bytes/4KiB` | **354 ns** (11.6 GB/s, 0 allocs) | **415 ns** (9.86 GB/s, 0 allocs) |
 | `bao.VerifyChunkWithProof/16KiB` | **2.67 µs** (6.14 GB/s, 0 allocs) | **8.36 µs** (1.96 GB/s, 0 allocs) |
-| `core.CompressBuffer` (16 KiB) | **2.03 µs** (8.08 GB/s, 0 allocs) | **7.81 µs** (2.10 GB/s, 0 allocs) |
+| `core.CompressSlice` (16 KiB) | **2.03 µs** (8.08 GB/s, 0 allocs) | **7.81 µs** (2.10 GB/s, 0 allocs) |
 | `core.CompressBlocks` (1 KiB XOF) | **146 ns** (7.04 GB/s, 0 allocs) | **481 ns** (2.13 GB/s, 0 allocs) |
 
 ### WebAssembly SIMD128 (`wasip1/wasm`, `wasmtime 46.0.1`, single-threaded)

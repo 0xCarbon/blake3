@@ -235,7 +235,7 @@ func compressRootStringLarge(s string, key *[8]uint32, flags uint32) core.Node {
 	ts := core.TreeStack{Key: *key, Flags: flags}
 	for len(s) > simdBufSize {
 		copy(buf[:], s[:simdBufSize])
-		cv := core.ChainingValue(core.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, ts.Flags))
+		cv := core.ChainingValue(core.CompressSlice(buf[:], &ts.Key, ts.Counter, ts.Flags))
 		ts.PushSubtree(cv, 4)
 		s = s[simdBufSize:]
 	}

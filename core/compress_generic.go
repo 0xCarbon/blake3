@@ -566,11 +566,6 @@ func sum256BlockIntoGeneric(out *[32]byte, src []byte) {
 	sum256BlockCVIntoGeneric(out, &IV, src, 0)
 }
 
-func sum256BlockGeneric(src []byte) (out [32]byte) {
-	sum256BlockIntoGeneric(&out, src)
-	return out
-}
-
 func sum256ChunkCVIntoGeneric(out *[32]byte, key *[8]uint32, src []byte, flags uint32) {
 	if len(src) <= BlockSize {
 		sum256BlockCVIntoGeneric(out, key, src, flags)
@@ -612,11 +607,6 @@ func compressCVBlockGeneric(cv *[8]uint32, src []byte, flags uint32) [8]uint32 {
 		loadBlockWords(&block, pad[:])
 	}
 	return compressChainingValueGeneric(cv, &block, 0, uint32(len(src)), flags)
-}
-
-func sum256ChunkGeneric(src []byte) (out [32]byte) {
-	sum256ChunkIntoGeneric(&out, src)
-	return out
 }
 
 func compressParentCVGeneric(left, right, key *[8]uint32, flags uint32) [8]uint32 {

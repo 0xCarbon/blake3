@@ -252,7 +252,7 @@ func (d KeyDeriver) derivePartsLarge(dst []byte, parts [][]byte) {
 			if buflen < simdBufSize {
 				continue
 			}
-			node := core.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, ts.Flags)
+			node := core.CompressSlice(buf[:], &ts.Key, ts.Counter, ts.Flags)
 			buflen = 0
 			if len(p) == 0 {
 				last, haveLast = node, true
@@ -262,12 +262,12 @@ func (d KeyDeriver) derivePartsLarge(dst []byte, parts [][]byte) {
 		}
 		for len(p) >= simdBufSize {
 			if len(p) == simdBufSize {
-				last = core.CompressBuffer((*[simdBufSize]byte)(p), simdBufSize, &ts.Key, ts.Counter, ts.Flags)
+				last = core.CompressSlice(p, &ts.Key, ts.Counter, ts.Flags)
 				haveLast = true
 				p = nil
 				break
 			}
-			cv := core.ChainingValue(core.CompressBuffer((*[simdBufSize]byte)(p), simdBufSize, &ts.Key, ts.Counter, ts.Flags))
+			cv := core.ChainingValue(core.CompressSlice(p[:simdBufSize], &ts.Key, ts.Counter, ts.Flags))
 			ts.PushSubtree(cv, bufHeight)
 			p = p[simdBufSize:]
 		}

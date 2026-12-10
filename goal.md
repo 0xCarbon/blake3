@@ -1,20 +1,20 @@
-# BLAKE3, Bao & LtHash — v3 Optimization & Codegen Roadmap
+# BLAKE3, Bao & LtHash — v1 Optimization & Readiness Roadmap
 
-This roadmap replaces the completed v2 roadmap (landed through `2607a04` and upgraded to Go `1.27.5` + `golangci-lint` `v2.16.0` in `c7812a6`). All three open GitHub tracker issues (`#1` `lthash`, `#2` `KeyDeriver`, `#3` Bao `O(log N)` random-access range proofs) are implemented and verified locally on `main` awaiting push; this v3 roadmap maps the remaining pure-Go microkernel, scheduling, and bulk-ingestion opportunities into clean, incrementally benchmarked waves.
+This roadmap tracks the remaining pure-Go microkernel, scheduling, bulk-ingestion, and release-readiness work for v1 of `github.com/0xCarbon/blake3` (`blake3`, `bao`, `lthash`, and `core`), built on Go `1.27.5` with `golangci-lint` `v2.16.0`. All core feature surfaces (`lthash` homomorphic multiset hashing `#1`, reusable `KeyDeriver` `#2`, and Bao `O(log N)` random-access range proofs `#3`) are implemented and verified locally on `main`; this roadmap organizes the remaining performance and v1 release work into clean, incrementally benchmarked waves.
 
 ## Non-Negotiable Repository Invariants
 
-- **100% Pure Go & Zero External Dependencies**: Go `>= 1.27.5`, `CGO_ENABLED=0`, stdlib-only (`go.mod` has zero third-party `require` directives), zero `unsafe`, zero `cgo`, zero `.s`/`.S`/`.c`/`.h` assembly or C files — enforced across 20 target configurations (including big-endian `linux/s390x`) by `make checkdeps`.
+- **100% Pure Go & Zero External Dependencies**: Go `>= 1.27.5`, `CGO_ENABLED=0`, stdlib-only (`go.mod` has zero third-party `require` directives), zero `unsafe`, zero `cgo`, zero `.s`/`.S`/`.c`/`.h` assembly or C files — enforced across 20 target configurations (including big-endian `linux/s390x`) by `make check-deps`.
 - **Bit-Identical Profiles**: `GOEXPERIMENT=simd` (`simd/archsimd` on `amd64`, `arm64`, `wasm`) and default scalar (`GOEXPERIMENT=`) must produce bit-identical outputs on every platform (`amd64`, `386`, `arm64`, `arm`, `riscv64`, `s390x`, `js/wasm`, `wasip1/wasm`).
 - **Evidence-Driven Codegen**: Every kernel or layout change is verified via `go build -gcflags=-m` (escape/inlining), `go tool objdump` (register spills, unexpected `CALL`s, instruction density), and alternating A/B `benchstat` on quiet dedicated hardware. Any change that does not demonstrably improve performance or clarity is reverted.
 - **Security, Fuzzing & Hygiene**: Untrusted inputs never panic, OOM, wrap `uint64`, leak secret keys, or bypass root authentication. Every wave passes `make ci` (`fmt-check`, `modernize-check`, `golangci-lint` v2 across 4 targets, `vet`, `docs-check`, `check-deps`, `test`, `race`, 22-config `cross-check`), `GODEBUG` CPU-tier sweeps, `wasip1/wasm` (`wasmtime`) + `js/wasm` (`node`) suites, and `make fuzz` across all 8 fuzz targets.
 
 ---
 
-## Current Verified Baseline (`c7812a6` / Wave 6.2)
+## Current Verified Baseline
 
-- **Toolchain**: Upgraded to Go `1.27.5` (`linux/amd64`) and `golangci-lint` `v2.16.0` (`c7812a6`); full `make ci`, `wasip1/wasm` (`wasmtime`) SIMD+scalar suites, and local Zen 3 AVX2 sanity benchmarks verified with zero regressions.
-- **Archived Quiet Whole-Machine Baselines** (`cc75916`, Go `1.27.1`, `-benchtime=250ms -count=6`, `CGO_ENABLED=0`, `cpu_cores_effective == cpu_cores`):
+- **Toolchain**: Go `1.27.5` (`linux/amd64`) and `golangci-lint` `v2.16.0`; full `make ci`, `wasip1/wasm` (`wasmtime`) SIMD+scalar suites, and local Zen 3 AVX2 sanity benchmarks verified with zero regressions.
+- **Archived Quiet Whole-Machine Baselines** (`-benchtime=250ms -count=6`, `CGO_ENABLED=0`, `cpu_cores_effective == cpu_cores`):
 
 | Workload | Zen 4 AVX-512 (7900X, 12C/24T) | Zen 3 AVX2 (5900XT, 16C/32T) | ARM64 NEON (GB10, 20C) | WASM SIMD128 (`wasmtime 46.0.1`) |
 | --- | ---: | ---: | ---: | ---: |
@@ -34,7 +34,7 @@ This roadmap replaces the completed v2 roadmap (landed through `2607a04` and upg
 | `bao.VerifyBuf/group=0/outboard/1MiB` | 16.75–17.50 GiB/s | 70.3 µs* (14.91 GB/s) | — | — (`16KiB`: 8.908 µs) |
 | `bao.VerifyChunk/1024` / `VerifySliceAppend/65536` | 1.465 µs / 10.172 µs | — | — | — |
 
-\*Measured locally on Go `1.27.5` (`c7812a6`, `-count=3 -benchtime=150ms`); remaining cells are archived Go `1.27.1` Wave 6.2 medians (`cc75916`).
+\*Measured locally on Go `1.27.5` (`-count=3 -benchtime=150ms`); remaining cells are archived Go `1.27.1` quiet whole-machine medians.
 
 ---
 
@@ -42,9 +42,9 @@ This roadmap replaces the completed v2 roadmap (landed through `2607a04` and upg
 
 - [ ] **1.1 AVX-512 16-way outer-loop spills & single-buffer scratch pool (`core/compress_amd64_avx512_simd.go`)**
   - **Baseline**: On Zen 4 AVX-512, `XOF/65536` reaches `9.53 GB/s` (`6.877 µs`, `-15.6%`) via stack-allocated `compressBlocksRunAVX512`, whereas `Sum256/16384` stayed flat at `2.083 µs` (`7.33 GiB/s`) and `Sum256/65536` sits at `7.756 µs` (`8.45 GB/s`).
-  - **Root cause**: `compressChunks16AVX512WithScratch` still incurs ~18 outer-loop `VecSP` spills between the two-half transpose and the 7-round compression loop, and single-buffer `sum256FullBufferAVX512` (and single-buffer `compressBufferAVX512` / `compressChunksAVX512`) pays `avx512ScratchPool.Get()`/`Put()` overhead instead of using a non-escaping stack `avx512Scratch`.
+  - **Root cause**: `compressChunks16AVX512WithScratch` still incurs ~18 outer-loop `VecSP` spills between the two-half transpose and the 7-round compression loop, and single-buffer `sum256FullBufferAVX512` (as well as single-buffer `compressBufferFullAVX512`, `compressSubtree16AVX512`, `compressSubtree16CombinedAVX512`, and `compressChunksDispatchAVX512`) pays `avx512ScratchPool.Get()`/`Put()` overhead instead of using a non-escaping stack `avx512Scratch`.
   - **Work**:
-    - Stack-allocate `avx512Scratch` on single-buffer `sum256FullBufferAVX512` (and evaluate the same for single-buffer `compressBufferAVX512` / `compressChunks16AVX512`), verifying via `go build -gcflags=-m ./core` that `avx512Scratch` does not escape to the heap.
+    - Stack-allocate `avx512Scratch` on single-buffer `sum256FullBufferAVX512` (and evaluate the same for `compressBufferFullAVX512`, `compressSubtree16AVX512`, `compressSubtree16CombinedAVX512`, and `compressChunksDispatchAVX512`), verifying via `go build -gcflags=-m ./core` that `avx512Scratch` does not escape to the heap.
     - Inspect `go tool objdump -s compressChunks16AVX512WithScratch` under Go `1.27.5` and restructure the transpose/loop register live ranges to eliminate or minimize outer-loop ZMM stack spills.
   - **Verification**: `objdump` spill count drop, `0 allocs/op` preserved for `<= 64 KiB`, alternating `benchstat` on Zen 4 AVX-512.
   - **Target**: `Sum256/16384` `7.33 → ~8.0–8.5 GiB/s`, `Sum256/65536` `8.45 → ~9.2 GB/s`.
@@ -71,7 +71,7 @@ This roadmap replaces the completed v2 roadmap (landed through `2607a04` and upg
   - **Baseline**: On NVIDIA GB10 ARM64 (20 cores), `Sum256/65536` runs single-threaded at `30.19 µs` (`2.02 GiB/s`, `0.88×` ARMv8 SHA2 `2.29 GiB/s`) because `minBufsPerWorker = 4` (`128 KiB` parallel fan-out threshold in `core/node.go`) is tuned for Zen 4 AVX-512 (`7.76 µs` at 64 KiB).
   - **Work**:
     - Extract `minBufsPerWorker` out of `core/node.go` into build-tagged files (`core/parallel_threshold_arm64.go` with `minBufsPerWorker = 2` → 64 KiB threshold, and `core/parallel_threshold_default.go` keeping `minBufsPerWorker = 4` → 128 KiB on `amd64` and other targets).
-    - Update `TestSum256Allocs` / documentation comments if 64 KiB on `arm64` now fans out when `GOMAXPROCS > 1` while strictly preserving `0 allocs/op` serial execution at `<= 32 KiB` (and for `SetMaxThreads(1)` / `Sum256Threads(..., 1)` at any size).
+    - Update allocation assertions and documentation comments if 64 KiB on `arm64` now fans out when `GOMAXPROCS > 1` while strictly preserving `0 allocs/op` serial execution at `<= 32 KiB` (and for `SetMaxThreads(1)` / `Sum256Threads(..., 1)` at any size).
   - **Verification**: Benchmark on quiet multi-core ARM64 (`GOMAXPROCS=20` and `GOMAXPROCS=1`) to confirm zero single-core regression and zero `amd64` behavior change.
   - **Target**: Multi-core ARM64 `Sum256/65536` `2.02 GiB/s → ~4–5 GiB/s` (`~2×` ARMv8 SHA2).
 
@@ -103,7 +103,7 @@ This roadmap replaces the completed v2 roadmap (landed through `2607a04` and upg
 
 ---
 
-## Wave 4 — Go 1.27.5 Codegen Re-Audit, Quiet Hardware Verification & Docs Refresh
+## Wave 4 — Go 1.27.5 Codegen Re-Audit, Quiet Hardware Verification & v1 Release Docs
 
 - [ ] **4.1 Go 1.27.5 codegen & gate audit**
   - Inspect `go tool objdump` and `go build -gcflags=-m` across `core/` and `lthash/` under Go `1.27.5` (`amd64` AVX-512 & AVX2, `arm64` NEON, `wasip1/wasm` SIMD128) to confirm zero unexpected heap escapes, inlining regressions, or register spill regressions.
@@ -113,13 +113,13 @@ This roadmap replaces the completed v2 roadmap (landed through `2607a04` and upg
     - WASM test suites in all 4 configs (`wasip1/wasm` via `wasmtime` and `js/wasm` via `node`, both `GOEXPERIMENT=simd` and `GOEXPERIMENT=`)
     - `make fuzz` across all 8 fuzz targets (`FuzzSumAndStreaming`, `FuzzHasherUnmarshalBinary`, `FuzzBaoRoundTrip`, `FuzzExtractSliceAtParity`, `FuzzBaoUntrustedInput`, `FuzzCompressSIMDvsGeneric`, `FuzzLtHashOps`, `FuzzLtHashUnmarshalBinary`)
 
-- [ ] **4.2 Quiet dedicated hardware verification & docs refresh**
+- [ ] **4.2 Quiet dedicated hardware verification & v1 release docs**
   - Run alternating A/B `benchstat` (`-benchtime=250ms -count=6 -benchmem`) on quiet whole-machine dedicated hosts (`cpu_cores_effective == cpu_cores`):
     - `linux/amd64` AVX-512 & AVX2 (`GODEBUG=cpu.avx512f=off`)
     - `linux/arm64` NEON
     - `wasip1/wasm` SIMD128 (`wasmtime`)
   - Operational rule for temporary cloud hosts: verify `cpu_cores_effective == cpu_cores` before benchmarking, destroy all temporary Vast.ai instances immediately after collecting logs, and confirm `0` active temporary instances via API.
-  - Refresh `README.md` and `ARCHITECTURE.md` with the verified Go `1.27.5` benchmark tables and any new Wave 1–3 APIs (`lthash` batch methods, etc.).
+  - Refresh `README.md` and `ARCHITECTURE.md` with the verified Go `1.27.5` benchmark tables and any new Wave 1–3 APIs (`lthash` batch methods, etc.) ready for v1 release.
 
 ---
 

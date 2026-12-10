@@ -154,14 +154,6 @@ func (s *TreeStack) mergeFinalCV(cv [8]uint32) Node {
 	return n
 }
 
-// FinalizeCV merges cv, the chaining value of the final non-root subtree, with
-// the non-empty stack and sets FlagRoot. Caller must ensure s.Counter > 0.
-func (s *TreeStack) FinalizeCV(cv [8]uint32) Node {
-	n := s.mergeFinalCV(cv)
-	n.Flags |= FlagRoot
-	return n
-}
-
 // minBufsPerWorker is the fewest 16 KiB buffers worth assigning to a parallel
 // worker (64 KiB = 4 buffers per worker matches physical core counts on 1 MiB
 // inputs and avoids goroutine overhead on <= 64 KiB inputs).
@@ -501,8 +493,7 @@ func Eigentrees(counter uint64, chunks uint64) iter.Seq[int] {
 }
 
 // CompressSlice compresses up to MaxSIMD chunks in parallel and returns their
-// root node. It is like CompressBuffer, but accepts a slice of any length up to
-// MaxSIMD*ChunkSize without copying.
+// unfinalized root Node.
 func CompressSlice(buf []byte, key *[8]uint32, counter uint64, flags uint32) Node {
 	if len(buf) == MaxSIMD*ChunkSize {
 		return compressBufferFull((*[MaxSIMD * ChunkSize]byte)(buf), key, counter, flags)
@@ -562,46 +553,6 @@ func compressTreeLarge(b []byte, key *[8]uint32, counter uint64, flags uint32, m
 	return ts.MergeFinal(CompressSlice(b[numFull*bufsize:], key, counter+uint64(numFull)*MaxSIMD, flags))
 }
 
-// CompressBuffers compresses len(cvs) full buffers in parallel, storing their
-// chaining values in cvs.
-func CompressBuffers(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32) {
-	CompressBuffersThreads(cvs, buf, key, counter, flags, 0)
-}
-
-// CompressBuffersThreads is like CompressBuffers, capping parallel worker
-// goroutines to maxThreads (<= 0 uses runtime.GOMAXPROCS(0); 1 runs serially).
-func CompressBuffersThreads(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32, maxThreads int) {
-	numBufs := len(cvs)
-	keyVal := *key
-	workers := min(numBufs/minBufsPerWorker, parallel.ResolveWorkers(maxThreads))
-	if workers <= 1 {
-		compressFullBuffersRange(cvs, buf, &keyVal, counter, flags)
-		return
-	}
-	// Flat fan-out onto even-aligned contiguous slices with caller executing
-	// the final slice (one fewer goroutine allocation and zero false sharing).
-	perWorker := (numBufs + workers - 1) / workers
-	if perWorker%2 != 0 {
-		perWorker++
-	}
-	const bufsize = MaxSIMD * ChunkSize
-	var wg sync.WaitGroup
-	start := 0
-	for start+perWorker < numBufs {
-		end := start + perWorker
-		wg.Add(1)
-		go compressBufferWorker(cvs[start:end], buf[start*bufsize:end*bufsize], keyVal, counter+uint64(start)*MaxSIMD, flags, &wg)
-		start = end
-	}
-	compressFullBuffersRange(cvs[start:numBufs], buf[start*bufsize:numBufs*bufsize], &keyVal, counter+uint64(start)*MaxSIMD, flags)
-	wg.Wait()
-}
-
-func compressBufferWorker(cvs [][8]uint32, buf []byte, key [8]uint32, counter uint64, flags uint32, wg *sync.WaitGroup) {
-	defer wg.Done()
-	compressFullBuffersRange(cvs, buf, &key, counter, flags)
-}
-
 // compressEigentreeSerial compresses a power-of-2 number of full buffers
 // (numBufs >= 2) into a single root Node using stack-only storage and batched
 // SIMD buffer/parent compression.
@@ -626,19 +577,6 @@ func compressEigentreeSerial(buf []byte, numBufs int, key *[8]uint32, counter ui
 		ts.PushSubtree(ChainingValue(node), 0)
 	}
 	panic("blake3/core: unreachable")
-}
-
-// CompressEigentree compresses an aligned power-of-2 slice of full buffers
-// (len(buf) == 2^k * MaxSIMD * ChunkSize, k >= 1) in parallel.
-func CompressEigentree(buf []byte, key *[8]uint32, counter uint64, flags uint32) Node {
-	return CompressEigentreeThreads(buf, key, counter, flags, 0)
-}
-
-// CompressEigentreeThreads is like CompressEigentree, capping parallel worker
-// goroutines to maxThreads (<= 0 uses runtime.GOMAXPROCS(0); 1 runs strictly
-// serially with zero heap allocations).
-func CompressEigentreeThreads(buf []byte, key *[8]uint32, counter uint64, flags uint32, maxThreads int) Node {
-	return CompressTree(buf, key, counter, flags, maxThreads)
 }
 
 // MergeEigentree merges the chaining values of 2^n buffers, returning the

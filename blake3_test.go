@@ -649,7 +649,7 @@ func TestSlimHasherTransitionsAndInitXOF(t *testing.T) {
 	}
 }
 
-func TestWave3ZeroAllocs(t *testing.T) {
+func TestSingleShotAndHasherZeroAllocs(t *testing.T) {
 	if testing.Short() || raceEnabled {
 		t.Skip("skipping alloc assertions in short or race mode")
 	}
@@ -1021,7 +1021,7 @@ func TestMaxThreadsControl(t *testing.T) {
 	}
 }
 
-func TestWave4ZeroAllocs(t *testing.T) {
+func TestKeyedStringAndThreadsZeroAllocs(t *testing.T) {
 	if testing.Short() || raceEnabled {
 		t.Skip("skipping alloc assertions in short or race mode")
 	}
@@ -1259,7 +1259,7 @@ func referenceTree(data []byte, key [8]uint32, counter uint64, flags uint32) cor
 	return ts.MergeFinal(core.CompressChunk(data, &key, counter+ts.Counter, flags))
 }
 
-func TestWave2MergeEigentreeVectorized(t *testing.T) {
+func TestMergeEigentreeVectorized(t *testing.T) {
 	r := rand.New(rand.NewSource(42))
 	var key [8]uint32
 	for i := range key {
@@ -1289,7 +1289,7 @@ func TestWave2MergeEigentreeVectorized(t *testing.T) {
 	}
 }
 
-func TestWave2UnifiedEngineNonPow2AndCounters(t *testing.T) {
+func TestCompressTreeNonPow2AndCounters(t *testing.T) {
 	const bufsize = core.MaxSIMD * core.ChunkSize
 	maxLen := 15<<20 + 7
 	data := make([]byte, maxLen)
@@ -1378,7 +1378,7 @@ func TestWave2UnifiedEngineNonPow2AndCounters(t *testing.T) {
 	}
 }
 
-func TestWave2XOFAndWriteRootOutput(t *testing.T) {
+func TestXOFAndWriteRootOutput(t *testing.T) {
 	in := testInput[:5000]
 	h := blake3.New(32, nil)
 	h.Write(in)
@@ -1421,7 +1421,7 @@ func TestWave2XOFAndWriteRootOutput(t *testing.T) {
 	}
 
 	// DeriveKey consistency across writeRootOutput sizes.
-	const ctx = "wave2 writeRootOutput test context"
+	const ctx = "writeRootOutput test context"
 	bigDK := make([]byte, 200000)
 	blake3.DeriveKey(bigDK, ctx, in)
 	for _, olen := range []int{0, 1, 32, 64, 65, 128, 129, 1024, 1088, 2048, 131072, 150000} {
@@ -1433,7 +1433,7 @@ func TestWave2XOFAndWriteRootOutput(t *testing.T) {
 	}
 }
 
-func TestWave2ReadFromAndStrings(t *testing.T) {
+func TestReadFromAndLargeStrings(t *testing.T) {
 	const maxLen = 9<<20 + 555
 	data := make([]byte, maxLen)
 	for i := 0; i < len(data); i += 29 {
@@ -1523,7 +1523,7 @@ func TestWave2ReadFromAndStrings(t *testing.T) {
 	}
 }
 
-func TestWave2ZeroAllocs(t *testing.T) {
+func TestSerialTreeAndXOFZeroAllocs(t *testing.T) {
 	if testing.Short() || raceEnabled {
 		t.Skip("skipping alloc assertions in short or race mode")
 	}
@@ -1824,7 +1824,7 @@ func TestKeyDeriverHasherCloneAndMarshal(t *testing.T) {
 	}
 }
 
-func TestWave3KeyDeriverZeroAllocs(t *testing.T) {
+func TestKeyDeriverZeroAllocs(t *testing.T) {
 	if testing.Short() || raceEnabled {
 		t.Skip("skipping alloc assertions in short or race mode")
 	}

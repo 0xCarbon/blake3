@@ -140,11 +140,6 @@ func compressChainingValue(cv *[8]uint32, block *[16]uint32, counter uint64, blo
 	return compressChainingValueGeneric(cv, block, counter, blockLen, flags)
 }
 
-func sum256Block(b []byte) (out [32]byte) {
-	sum256BlockInto(&out, b)
-	return out
-}
-
 func sum256BlockInto(out *[32]byte, b []byte) {
 	if haveAVX512 {
 		sum256BlockIntoAVX512(out, b)
@@ -246,11 +241,6 @@ func compressCVBlock(cv *[8]uint32, b []byte, flags uint32) [8]uint32 {
 		return compressCVBlockAVX(cv, b, flags)
 	}
 	return compressCVBlockGeneric(cv, b, flags)
-}
-
-func sum256Chunk(b []byte) (out [32]byte) {
-	sum256ChunkInto(&out, b)
-	return out
 }
 
 func sum256ChunkInto(out *[32]byte, b []byte) {
@@ -371,7 +361,9 @@ func sum512NodeInto(out *[64]byte, n *Node) {
 
 func sum256Slice(b []byte) [32]byte {
 	if len(b) <= ChunkSize {
-		return sum256Chunk(b)
+		var out [32]byte
+		sum256ChunkInto(&out, b)
+		return out
 	}
 	if len(b) == MaxSIMD*ChunkSize {
 		if haveAVX512 {

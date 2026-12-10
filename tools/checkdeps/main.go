@@ -136,7 +136,7 @@ func audit(root string) error {
 		}
 		// Pinned development-only linter tool modfiles (invoked via go tool -modfile=...)
 		// are never imported by any library package; auditModulePackages still proves the
-		// active module graph has zero external dependencies across all 18 target configs.
+		// active module graph has zero external dependencies across all 20 target configs.
 		if filepath.ToSlash(rel) == "tools/golangci-lint.mod" {
 			return nil
 		}
