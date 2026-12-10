@@ -2,13 +2,9 @@
 
 package guts
 
-import (
-	"math"
-	"simd/archsimd"
-)
+import "simd/archsimd"
 
 var (
-	seq4Wasm      = [4]uint32{0, 1, 2, 3}
 	rot16MaskWasm = [16]int8{2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13}
 	rot8MaskWasm  = [16]int8{1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12}
 
@@ -22,186 +18,7 @@ var (
 	swzLo64RWasm  = [16]int8{16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7}
 	swzHi64LWasm  = [16]int8{8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16}
 	swzHi64RWasm  = [16]int8{16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15}
-
-	iv0Vec4Wasm   = [4]uint32{0x6A09E667, 0x6A09E667, 0x6A09E667, 0x6A09E667}
-	iv1Vec4Wasm   = [4]uint32{0xBB67AE85, 0xBB67AE85, 0xBB67AE85, 0xBB67AE85}
-	iv2Vec4Wasm   = [4]uint32{0x3C6EF372, 0x3C6EF372, 0x3C6EF372, 0x3C6EF372}
-	iv3Vec4Wasm   = [4]uint32{0xA54FF53A, 0xA54FF53A, 0xA54FF53A, 0xA54FF53A}
-	blockLen4Wasm = [4]uint32{BlockSize, BlockSize, BlockSize, BlockSize}
 )
-
-func compressNode(out *[16]uint32, cv *[8]uint32, block *[16]uint32, counter uint64, blockLen uint32, flags uint32) {
-	compressNodeGeneric(out, cv, block, counter, blockLen, flags)
-}
-
-func compressChainingValue(cv *[8]uint32, block *[16]uint32, counter uint64, blockLen uint32, flags uint32) [8]uint32 {
-	return compressChainingValueGeneric(cv, block, counter, blockLen, flags)
-}
-
-func sum256Block(b []byte) [32]byte {
-	return sum256BlockGeneric(b)
-}
-
-func sum256BlockInto(out *[32]byte, b []byte) {
-	sum256BlockIntoGeneric(out, b)
-}
-
-func sum256Chunk(b []byte) [32]byte {
-	return sum256ChunkGeneric(b)
-}
-
-func sum256ChunkInto(out *[32]byte, b []byte) {
-	sum256ChunkIntoGeneric(out, b)
-}
-
-func sum256Parent(left, right *[8]uint32) [32]byte {
-	return sum256ParentGeneric(left, right)
-}
-
-func sum256Node(n *Node) [32]byte {
-	return sum256NodeGeneric(n)
-}
-
-func sum512BlockInto(out *[64]byte, b []byte) {
-	sum512BlockIntoGeneric(out, b)
-}
-
-func sum512NodeInto(out *[64]byte, n *Node) {
-	sum512NodeIntoGeneric(out, n)
-}
-
-func sum256Slice(b []byte) [32]byte {
-	if len(b) <= ChunkSize {
-		return sum256ChunkGeneric(b)
-	}
-	if len(b) == MaxSIMD*ChunkSize {
-		return sum256FullBufferWasm(b)
-	}
-	return sum256SliceDefault(b)
-}
-
-func reduceParents16Wasm(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *[8][8]uint32, lvl3 *[MaxSIMD][8]uint32, key *[8]uint32, flags uint32) {
-	compressParents4OutWasm((*[4][8]uint32)(lvl2[0:4]), (*[8][8]uint32)(lvl3[0:8]), key, flags)
-	compressParents4OutWasm((*[4][8]uint32)(lvl2[4:8]), (*[8][8]uint32)(lvl3[8:16]), key, flags)
-	compressParents4OutWasm(lvl1, lvl2, key, flags)
-	lvl0[0] = compressParentCVGeneric(&lvl1[0], &lvl1[1], key, flags)
-	lvl0[1] = compressParentCVGeneric(&lvl1[2], &lvl1[3], key, flags)
-}
-
-func reduceSubtree16Wasm(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *[8][8]uint32, lvl3 *[MaxSIMD][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32) {
-	compressChunks4SlicesWasm((*[4][8]uint32)(lvl3[0:4]), buf[0*ChunkSize:], buf[1*ChunkSize:], buf[2*ChunkSize:], buf[3*ChunkSize:], key, counter, flags)
-	compressChunks4SlicesWasm((*[4][8]uint32)(lvl3[4:8]), buf[4*ChunkSize:], buf[5*ChunkSize:], buf[6*ChunkSize:], buf[7*ChunkSize:], key, counter+4, flags)
-	compressChunks4SlicesWasm((*[4][8]uint32)(lvl3[8:12]), buf[8*ChunkSize:], buf[9*ChunkSize:], buf[10*ChunkSize:], buf[11*ChunkSize:], key, counter+8, flags)
-	compressChunks4SlicesWasm((*[4][8]uint32)(lvl3[12:16]), buf[12*ChunkSize:], buf[13*ChunkSize:], buf[14*ChunkSize:], buf[15*ChunkSize:], key, counter+12, flags)
-	reduceParents16Wasm(lvl0, lvl1, lvl2, lvl3, key, flags)
-}
-
-func compressSubtree16Combined(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *[8][8]uint32, lvl3 *[MaxSIMD][8]uint32, enc []byte, counter uint64, rootFlags uint32) [8]uint32 {
-	_ = enc[BaoCombined16Size-1]
-	compressChunks4SlicesWasm((*[4][8]uint32)(lvl3[0:4]), enc[256:], enc[1280:], enc[2368:], enc[3392:], &IV, counter, 0)
-	compressChunks4SlicesWasm((*[4][8]uint32)(lvl3[4:8]), enc[4544:], enc[5568:], enc[6656:], enc[7680:], &IV, counter+4, 0)
-	compressChunks4SlicesWasm((*[4][8]uint32)(lvl3[8:12]), enc[8896:], enc[9920:], enc[11008:], enc[12032:], &IV, counter+8, 0)
-	compressChunks4SlicesWasm((*[4][8]uint32)(lvl3[12:16]), enc[13184:], enc[14208:], enc[15296:], enc[16320:], &IV, counter+12, 0)
-	reduceParents16Wasm(lvl0, lvl1, lvl2, lvl3, &IV, 0)
-	return compressParentCVGeneric(&lvl0[0], &lvl0[1], &IV, rootFlags)
-}
-
-func compressFullBuffersRange(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32) {
-	const bufsize = MaxSIMD * ChunkSize
-	var lvl3 [16][8]uint32
-	var lvl2 [8][8]uint32
-	var lvl1 [4][8]uint32
-	var lvl0 [2][8]uint32
-	for i := range cvs {
-		b := buf[i*bufsize : (i+1)*bufsize]
-		reduceSubtree16Wasm(&lvl0, &lvl1, &lvl2, &lvl3, b, key, counter+uint64(i)*MaxSIMD, flags)
-		cvs[i] = compressParentCVGeneric(&lvl0[0], &lvl0[1], key, flags)
-	}
-}
-
-func compressBufferFull(buf *[MaxSIMD * ChunkSize]byte, key *[8]uint32, counter uint64, flags uint32) Node {
-	var lvl3 [16][8]uint32
-	var lvl2 [8][8]uint32
-	var lvl1 [4][8]uint32
-	var lvl0 [2][8]uint32
-	reduceSubtree16Wasm(&lvl0, &lvl1, &lvl2, &lvl3, buf[:], key, counter, flags)
-	return ParentNode(lvl0[0], lvl0[1], key, flags)
-}
-
-func sum256FullBufferWasm(b []byte) [32]byte {
-	var lvl3 [16][8]uint32
-	var lvl2 [8][8]uint32
-	var lvl1 [4][8]uint32
-	var lvl0 [2][8]uint32
-	reduceSubtree16Wasm(&lvl0, &lvl1, &lvl2, &lvl3, b, &IV, 0, 0)
-	return sum256ParentGeneric(&lvl0[0], &lvl0[1])
-}
-
-func compressSubtree16(lvl0 *[2][8]uint32, lvl1 *[4][8]uint32, lvl2 *[8][8]uint32, lvl3 *[MaxSIMD][8]uint32, buf []byte, counter uint64, rootFlags uint32) [8]uint32 {
-	reduceSubtree16Wasm(lvl0, lvl1, lvl2, lvl3, buf, &IV, counter, 0)
-	return compressParentCVGeneric(&lvl0[0], &lvl0[1], &IV, rootFlags)
-}
-
-func compressChunkBlocks(cv *[8]uint32, blocks []byte, counter uint64, flags uint32) {
-	compressChunkBlocksGeneric(cv, blocks, counter, flags)
-}
-
-func compressChunks(cvs *[MaxSIMD][8]uint32, buf []byte, n int, key *[8]uint32, counter uint64, flags uint32) {
-	for i := 0; i < n; i += 4 {
-		rem := n - i
-		base := i * ChunkSize
-		switch rem {
-		case 1:
-			cvs[i] = ChainingValue(compressChunk(buf[base:base+ChunkSize], key, counter+uint64(i), flags))
-		case 2:
-			c0, c1 := buf[base:], buf[base+ChunkSize:]
-			compressChunks4SlicesWasm((*[4][8]uint32)(cvs[i:i+4]), c0, c1, c1, c1, key, counter+uint64(i), flags)
-		case 3:
-			c0, c1, c2 := buf[base:], buf[base+ChunkSize:], buf[base+2*ChunkSize:]
-			compressChunks4SlicesWasm((*[4][8]uint32)(cvs[i:i+4]), c0, c1, c2, c2, key, counter+uint64(i), flags)
-		default:
-			compressChunks4SlicesWasm((*[4][8]uint32)(cvs[i:i+4]), buf[base:], buf[base+ChunkSize:], buf[base+2*ChunkSize:], buf[base+3*ChunkSize:], key, counter+uint64(i), flags)
-		}
-	}
-}
-
-func compressParents(cvs *[MaxSIMD][8]uint32, n int, key *[8]uint32, flags uint32) {
-	for i := 0; i < n; i += 4 {
-		rem := n - i
-		switch rem {
-		case 1:
-			cvs[i] = compressParentCVGeneric(&cvs[i*2], &cvs[i*2+1], key, flags)
-		case 2:
-			cvs[i] = compressParentCVGeneric(&cvs[i*2], &cvs[i*2+1], key, flags)
-			cvs[i+1] = compressParentCVGeneric(&cvs[i*2+2], &cvs[i*2+3], key, flags)
-		default:
-			compressParents4OutWasm((*[4][8]uint32)(cvs[i:i+4]), (*[8][8]uint32)(cvs[i*2:i*2+8]), key, flags)
-		}
-	}
-}
-
-func compressBlocks(out *[MaxSIMD * BlockSize]byte, n Node) {
-	compressBlocksRunWasm(out[:], &n.Block, &n.CV, n.Counter, n.BlockLen, n.Flags)
-}
-
-func compressBlocksRun(dst []byte, n *Node) {
-	compressBlocksRunWasm(dst, &n.Block, &n.CV, n.Counter, n.BlockLen, n.Flags)
-}
-
-func counters4Wasm(counter uint64) (lo, hi archsimd.Uint32x4) {
-	if uint32(counter) <= math.MaxUint32-3 {
-		lo = archsimd.BroadcastUint32x4(uint32(counter)).Add(archsimd.LoadUint32x4Array(&seq4Wasm))
-		hi = archsimd.BroadcastUint32x4(uint32(counter >> 32))
-		return lo, hi
-	}
-	var loArr, hiArr [4]uint32
-	for i := range 4 {
-		c := counter + uint64(i)
-		loArr[i] = uint32(c)
-		hiArr[i] = uint32(c >> 32)
-	}
-	return archsimd.LoadUint32x4Array(&loArr), archsimd.LoadUint32x4Array(&hiArr)
-}
 
 func transpose4Wasm(r0, r1, r2, r3 archsimd.Uint32x4) (archsimd.Uint32x4, archsimd.Uint32x4, archsimd.Uint32x4, archsimd.Uint32x4) {
 	b0 := r0.ReshapeToUint8s().BitsToInt8()
@@ -230,19 +47,24 @@ func transpose4Wasm(r0, r1, r2, r3 archsimd.Uint32x4) (archsimd.Uint32x4, archsi
 	return o0, o1, o2, o3
 }
 
-func g4Wasm(a, b, c, d archsimd.Uint32x4, mx, my *[4]uint32, r16, r8 archsimd.Int8x16) (archsimd.Uint32x4, archsimd.Uint32x4, archsimd.Uint32x4, archsimd.Uint32x4) {
-	a = a.Add(archsimd.LoadUint32x4Array(mx)).Add(b)
+func g4Wasm(a, b, c, d, mx, my archsimd.Uint32x4, r16, r8 archsimd.Int8x16) (archsimd.Uint32x4, archsimd.Uint32x4, archsimd.Uint32x4, archsimd.Uint32x4) {
+	a = a.Add(mx).Add(b)
 	d = d.Xor(a).ReshapeToUint8s().BitsToInt8().LookupOrZero(r16).ToBits().ReshapeToUint32s()
 	c = c.Add(d)
 	b = b.Xor(c).RotateAllRight(12)
-	a = a.Add(archsimd.LoadUint32x4Array(my)).Add(b)
+	a = a.Add(my).Add(b)
 	d = d.Xor(a).ReshapeToUint8s().BitsToInt8().LookupOrZero(r8).ToBits().ReshapeToUint32s()
 	c = c.Add(d)
 	b = b.Xor(c).RotateAllRight(7)
 	return a, b, c, d
 }
 
-func compressChunks4SlicesWasm(cvs *[4][8]uint32, s0, s1, s2, s3 []byte, key *[8]uint32, counter uint64, flags uint32) {
+// compressChunks4Slices keeps the 7 BLAKE3 rounds unrolled with transposed
+// message vectors m0..m15 held directly in v128 locals. Measured under
+// wasmtime, an indexed 7-round loop adds 112 linear-memory schedule+message
+// loads per block (~20% slower on 16 KiB), whereas register-resident unrolled
+// rounds eliminate the 256-byte mv scratch array and gain +15-24% on Sum256.
+func compressChunks4Slices(cvs *[4][8]uint32, s0, s1, s2, s3 []byte, key *[8]uint32, counter uint64, flags uint32) {
 	b0 := (*[ChunkSize]byte)(s0)
 	b1 := (*[ChunkSize]byte)(s1)
 	b2 := (*[ChunkSize]byte)(s2)
@@ -257,26 +79,36 @@ func compressChunks4SlicesWasm(cvs *[4][8]uint32, s0, s1, s2, s3 []byte, key *[8
 	v6 := archsimd.BroadcastUint32x4(key[6])
 	v7 := archsimd.BroadcastUint32x4(key[7])
 
-	ctrLo, ctrHi := counters4Wasm(counter)
+	ctrLo, ctrHi := counters4(counter)
 	r16 := archsimd.LoadInt8x16Array(&rot16MaskWasm)
 	r8 := archsimd.LoadInt8x16Array(&rot8MaskWasm)
 
-	var mv [16][4]uint32
 	for blk := range 16 {
 		base := blk * BlockSize
-		for q := range 4 {
-			o := base + q*16
-			m0, m1, m2, m3 := transpose4Wasm(
-				archsimd.LoadUint8x16(b0[o:o+16]).ReshapeToUint32s(),
-				archsimd.LoadUint8x16(b1[o:o+16]).ReshapeToUint32s(),
-				archsimd.LoadUint8x16(b2[o:o+16]).ReshapeToUint32s(),
-				archsimd.LoadUint8x16(b3[o:o+16]).ReshapeToUint32s(),
-			)
-			m0.StoreArray(&mv[q*4+0])
-			m1.StoreArray(&mv[q*4+1])
-			m2.StoreArray(&mv[q*4+2])
-			m3.StoreArray(&mv[q*4+3])
-		}
+		m0, m1, m2, m3 := transpose4Wasm(
+			archsimd.LoadUint8x16(b0[base+0:base+16]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b1[base+0:base+16]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b2[base+0:base+16]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b3[base+0:base+16]).ReshapeToUint32s(),
+		)
+		m4, m5, m6, m7 := transpose4Wasm(
+			archsimd.LoadUint8x16(b0[base+16:base+32]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b1[base+16:base+32]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b2[base+16:base+32]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b3[base+16:base+32]).ReshapeToUint32s(),
+		)
+		m8, m9, m10, m11 := transpose4Wasm(
+			archsimd.LoadUint8x16(b0[base+32:base+48]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b1[base+32:base+48]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b2[base+32:base+48]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b3[base+32:base+48]).ReshapeToUint32s(),
+		)
+		m12, m13, m14, m15 := transpose4Wasm(
+			archsimd.LoadUint8x16(b0[base+48:base+64]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b1[base+48:base+64]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b2[base+48:base+64]).ReshapeToUint32s(),
+			archsimd.LoadUint8x16(b3[base+48:base+64]).ReshapeToUint32s(),
+		)
 
 		f := flags
 		if blk == 0 {
@@ -286,84 +118,84 @@ func compressChunks4SlicesWasm(cvs *[4][8]uint32, s0, s1, s2, s3 []byte, key *[8
 			f |= FlagChunkEnd
 		}
 
-		v8 := archsimd.LoadUint32x4Array(&iv0Vec4Wasm)
-		v9 := archsimd.LoadUint32x4Array(&iv1Vec4Wasm)
-		v10 := archsimd.LoadUint32x4Array(&iv2Vec4Wasm)
-		v11 := archsimd.LoadUint32x4Array(&iv3Vec4Wasm)
+		v8 := archsimd.LoadUint32x4Array(&iv0Vec4)
+		v9 := archsimd.LoadUint32x4Array(&iv1Vec4)
+		v10 := archsimd.LoadUint32x4Array(&iv2Vec4)
+		v11 := archsimd.LoadUint32x4Array(&iv3Vec4)
 		v12 := ctrLo
 		v13 := ctrHi
-		v14 := archsimd.LoadUint32x4Array(&blockLen4Wasm)
+		v14 := archsimd.LoadUint32x4Array(&blockLen4)
 		v15 := archsimd.BroadcastUint32x4(f)
 
 		// Round 0
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[0], &mv[1], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[2], &mv[3], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[4], &mv[5], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[6], &mv[7], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[8], &mv[9], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[10], &mv[11], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[12], &mv[13], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[14], &mv[15], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m0, m1, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m2, m3, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m4, m5, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m6, m7, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m8, m9, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m10, m11, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m12, m13, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m14, m15, r16, r8)
 
 		// Round 1
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[2], &mv[6], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[3], &mv[10], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[7], &mv[0], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[4], &mv[13], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[1], &mv[11], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[12], &mv[5], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[9], &mv[14], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[15], &mv[8], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m2, m6, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m3, m10, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m7, m0, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m4, m13, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m1, m11, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m12, m5, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m9, m14, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m15, m8, r16, r8)
 
 		// Round 2
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[3], &mv[4], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[10], &mv[12], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[13], &mv[2], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[7], &mv[14], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[6], &mv[5], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[9], &mv[0], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[11], &mv[15], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[8], &mv[1], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m3, m4, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m10, m12, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m13, m2, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m7, m14, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m6, m5, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m9, m0, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m11, m15, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m8, m1, r16, r8)
 
 		// Round 3
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[10], &mv[7], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[12], &mv[9], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[14], &mv[3], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[13], &mv[15], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[4], &mv[0], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[11], &mv[2], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[5], &mv[8], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[1], &mv[6], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m10, m7, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m12, m9, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m14, m3, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m13, m15, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m4, m0, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m11, m2, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m5, m8, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m1, m6, r16, r8)
 
 		// Round 4
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[12], &mv[13], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[9], &mv[11], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[15], &mv[10], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[14], &mv[8], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[7], &mv[2], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[5], &mv[3], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[0], &mv[1], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[6], &mv[4], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m12, m13, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m9, m11, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m15, m10, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m14, m8, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m7, m2, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m5, m3, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m0, m1, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m6, m4, r16, r8)
 
 		// Round 5
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[9], &mv[14], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[11], &mv[5], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[8], &mv[12], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[15], &mv[1], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[13], &mv[3], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[0], &mv[10], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[2], &mv[6], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[4], &mv[7], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m9, m14, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m11, m5, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m8, m12, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m15, m1, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m13, m3, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m0, m10, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m2, m6, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m4, m7, r16, r8)
 
 		// Round 6
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[11], &mv[15], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[5], &mv[0], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[1], &mv[9], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[8], &mv[6], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[14], &mv[10], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[2], &mv[12], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[3], &mv[4], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[7], &mv[13], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m11, m15, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m5, m0, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m1, m9, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m8, m6, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m14, m10, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m2, m12, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m3, m4, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m7, m13, r16, r8)
 
 		v0 = v0.Xor(v8)
 		v1 = v1.Xor(v9)
@@ -387,48 +219,31 @@ func compressChunks4SlicesWasm(cvs *[4][8]uint32, s0, s1, s2, s3 []byte, key *[8
 	r7.Store(cvs[3][4:8])
 }
 
-func compressParents4OutWasm(parents *[4][8]uint32, cvs *[8][8]uint32, key *[8]uint32, flags uint32) {
-	var mv [16][4]uint32
+func compressParents4Out(parents *[4][8]uint32, cvs *[8][8]uint32, key *[8]uint32, flags uint32) {
 	m0, m1, m2, m3 := transpose4Wasm(
 		archsimd.LoadUint32x4(cvs[0][0:4]),
 		archsimd.LoadUint32x4(cvs[2][0:4]),
 		archsimd.LoadUint32x4(cvs[4][0:4]),
 		archsimd.LoadUint32x4(cvs[6][0:4]),
 	)
-	m0.StoreArray(&mv[0])
-	m1.StoreArray(&mv[1])
-	m2.StoreArray(&mv[2])
-	m3.StoreArray(&mv[3])
-	m0, m1, m2, m3 = transpose4Wasm(
+	m4, m5, m6, m7 := transpose4Wasm(
 		archsimd.LoadUint32x4(cvs[0][4:8]),
 		archsimd.LoadUint32x4(cvs[2][4:8]),
 		archsimd.LoadUint32x4(cvs[4][4:8]),
 		archsimd.LoadUint32x4(cvs[6][4:8]),
 	)
-	m0.StoreArray(&mv[4])
-	m1.StoreArray(&mv[5])
-	m2.StoreArray(&mv[6])
-	m3.StoreArray(&mv[7])
-	m0, m1, m2, m3 = transpose4Wasm(
+	m8, m9, m10, m11 := transpose4Wasm(
 		archsimd.LoadUint32x4(cvs[1][0:4]),
 		archsimd.LoadUint32x4(cvs[3][0:4]),
 		archsimd.LoadUint32x4(cvs[5][0:4]),
 		archsimd.LoadUint32x4(cvs[7][0:4]),
 	)
-	m0.StoreArray(&mv[8])
-	m1.StoreArray(&mv[9])
-	m2.StoreArray(&mv[10])
-	m3.StoreArray(&mv[11])
-	m0, m1, m2, m3 = transpose4Wasm(
+	m12, m13, m14, m15 := transpose4Wasm(
 		archsimd.LoadUint32x4(cvs[1][4:8]),
 		archsimd.LoadUint32x4(cvs[3][4:8]),
 		archsimd.LoadUint32x4(cvs[5][4:8]),
 		archsimd.LoadUint32x4(cvs[7][4:8]),
 	)
-	m0.StoreArray(&mv[12])
-	m1.StoreArray(&mv[13])
-	m2.StoreArray(&mv[14])
-	m3.StoreArray(&mv[15])
 
 	v0 := archsimd.BroadcastUint32x4(key[0])
 	v1 := archsimd.BroadcastUint32x4(key[1])
@@ -438,85 +253,85 @@ func compressParents4OutWasm(parents *[4][8]uint32, cvs *[8][8]uint32, key *[8]u
 	v5 := archsimd.BroadcastUint32x4(key[5])
 	v6 := archsimd.BroadcastUint32x4(key[6])
 	v7 := archsimd.BroadcastUint32x4(key[7])
-	v8 := archsimd.LoadUint32x4Array(&iv0Vec4Wasm)
-	v9 := archsimd.LoadUint32x4Array(&iv1Vec4Wasm)
-	v10 := archsimd.LoadUint32x4Array(&iv2Vec4Wasm)
-	v11 := archsimd.LoadUint32x4Array(&iv3Vec4Wasm)
+	v8 := archsimd.LoadUint32x4Array(&iv0Vec4)
+	v9 := archsimd.LoadUint32x4Array(&iv1Vec4)
+	v10 := archsimd.LoadUint32x4Array(&iv2Vec4)
+	v11 := archsimd.LoadUint32x4Array(&iv3Vec4)
 	var v12, v13 archsimd.Uint32x4
-	v14 := archsimd.LoadUint32x4Array(&blockLen4Wasm)
+	v14 := archsimd.LoadUint32x4Array(&blockLen4)
 	v15 := archsimd.BroadcastUint32x4(flags | FlagParent)
 	r16 := archsimd.LoadInt8x16Array(&rot16MaskWasm)
 	r8 := archsimd.LoadInt8x16Array(&rot8MaskWasm)
 
 	// Round 0
-	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[0], &mv[1], r16, r8)
-	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[2], &mv[3], r16, r8)
-	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[4], &mv[5], r16, r8)
-	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[6], &mv[7], r16, r8)
-	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[8], &mv[9], r16, r8)
-	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[10], &mv[11], r16, r8)
-	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[12], &mv[13], r16, r8)
-	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[14], &mv[15], r16, r8)
+	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m0, m1, r16, r8)
+	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m2, m3, r16, r8)
+	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m4, m5, r16, r8)
+	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m6, m7, r16, r8)
+	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m8, m9, r16, r8)
+	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m10, m11, r16, r8)
+	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m12, m13, r16, r8)
+	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m14, m15, r16, r8)
 
 	// Round 1
-	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[2], &mv[6], r16, r8)
-	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[3], &mv[10], r16, r8)
-	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[7], &mv[0], r16, r8)
-	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[4], &mv[13], r16, r8)
-	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[1], &mv[11], r16, r8)
-	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[12], &mv[5], r16, r8)
-	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[9], &mv[14], r16, r8)
-	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[15], &mv[8], r16, r8)
+	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m2, m6, r16, r8)
+	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m3, m10, r16, r8)
+	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m7, m0, r16, r8)
+	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m4, m13, r16, r8)
+	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m1, m11, r16, r8)
+	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m12, m5, r16, r8)
+	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m9, m14, r16, r8)
+	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m15, m8, r16, r8)
 
 	// Round 2
-	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[3], &mv[4], r16, r8)
-	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[10], &mv[12], r16, r8)
-	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[13], &mv[2], r16, r8)
-	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[7], &mv[14], r16, r8)
-	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[6], &mv[5], r16, r8)
-	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[9], &mv[0], r16, r8)
-	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[11], &mv[15], r16, r8)
-	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[8], &mv[1], r16, r8)
+	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m3, m4, r16, r8)
+	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m10, m12, r16, r8)
+	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m13, m2, r16, r8)
+	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m7, m14, r16, r8)
+	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m6, m5, r16, r8)
+	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m9, m0, r16, r8)
+	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m11, m15, r16, r8)
+	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m8, m1, r16, r8)
 
 	// Round 3
-	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[10], &mv[7], r16, r8)
-	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[12], &mv[9], r16, r8)
-	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[14], &mv[3], r16, r8)
-	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[13], &mv[15], r16, r8)
-	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[4], &mv[0], r16, r8)
-	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[11], &mv[2], r16, r8)
-	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[5], &mv[8], r16, r8)
-	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[1], &mv[6], r16, r8)
+	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m10, m7, r16, r8)
+	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m12, m9, r16, r8)
+	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m14, m3, r16, r8)
+	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m13, m15, r16, r8)
+	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m4, m0, r16, r8)
+	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m11, m2, r16, r8)
+	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m5, m8, r16, r8)
+	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m1, m6, r16, r8)
 
 	// Round 4
-	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[12], &mv[13], r16, r8)
-	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[9], &mv[11], r16, r8)
-	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[15], &mv[10], r16, r8)
-	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[14], &mv[8], r16, r8)
-	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[7], &mv[2], r16, r8)
-	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[5], &mv[3], r16, r8)
-	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[0], &mv[1], r16, r8)
-	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[6], &mv[4], r16, r8)
+	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m12, m13, r16, r8)
+	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m9, m11, r16, r8)
+	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m15, m10, r16, r8)
+	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m14, m8, r16, r8)
+	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m7, m2, r16, r8)
+	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m5, m3, r16, r8)
+	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m0, m1, r16, r8)
+	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m6, m4, r16, r8)
 
 	// Round 5
-	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[9], &mv[14], r16, r8)
-	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[11], &mv[5], r16, r8)
-	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[8], &mv[12], r16, r8)
-	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[15], &mv[1], r16, r8)
-	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[13], &mv[3], r16, r8)
-	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[0], &mv[10], r16, r8)
-	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[2], &mv[6], r16, r8)
-	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[4], &mv[7], r16, r8)
+	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m9, m14, r16, r8)
+	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m11, m5, r16, r8)
+	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m8, m12, r16, r8)
+	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m15, m1, r16, r8)
+	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m13, m3, r16, r8)
+	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m0, m10, r16, r8)
+	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m2, m6, r16, r8)
+	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m4, m7, r16, r8)
 
 	// Round 6
-	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[11], &mv[15], r16, r8)
-	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[5], &mv[0], r16, r8)
-	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[1], &mv[9], r16, r8)
-	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[8], &mv[6], r16, r8)
-	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[14], &mv[10], r16, r8)
-	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[2], &mv[12], r16, r8)
-	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[3], &mv[4], r16, r8)
-	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[7], &mv[13], r16, r8)
+	v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m11, m15, r16, r8)
+	v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m5, m0, r16, r8)
+	v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m1, m9, r16, r8)
+	v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m8, m6, r16, r8)
+	v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m14, m10, r16, r8)
+	v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m2, m12, r16, r8)
+	v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m3, m4, r16, r8)
+	v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m7, m13, r16, r8)
 
 	r0, r1, r2, r3 := transpose4Wasm(v0.Xor(v8), v1.Xor(v9), v2.Xor(v10), v3.Xor(v11))
 	r0.Store(parents[0][0:4])
@@ -530,7 +345,7 @@ func compressParents4OutWasm(parents *[4][8]uint32, cvs *[8][8]uint32, key *[8]u
 	r7.Store(parents[3][4:8])
 }
 
-func compressBlocksRunWasm(dst []byte, block *[16]uint32, cv *[8]uint32, counter uint64, blockLen uint32, flags uint32) {
+func compressBlocksRun4(dst []byte, block *[16]uint32, cv *[8]uint32, counter uint64, blockLen uint32, flags uint32) {
 	var mv [16][4]uint32
 	for i := range 16 {
 		archsimd.BroadcastUint32x4(block[i]).StoreArray(&mv[i])
@@ -551,84 +366,100 @@ func compressBlocksRunWasm(dst []byte, block *[16]uint32, cv *[8]uint32, counter
 	for off := 0; off < len(dst); off += 4 * BlockSize {
 		out := dst[off : off+4*BlockSize]
 		_ = out[255]
+		m0 := archsimd.LoadUint32x4Array(&mv[0])
+		m1 := archsimd.LoadUint32x4Array(&mv[1])
+		m2 := archsimd.LoadUint32x4Array(&mv[2])
+		m3 := archsimd.LoadUint32x4Array(&mv[3])
+		m4 := archsimd.LoadUint32x4Array(&mv[4])
+		m5 := archsimd.LoadUint32x4Array(&mv[5])
+		m6 := archsimd.LoadUint32x4Array(&mv[6])
+		m7 := archsimd.LoadUint32x4Array(&mv[7])
+		m8 := archsimd.LoadUint32x4Array(&mv[8])
+		m9 := archsimd.LoadUint32x4Array(&mv[9])
+		m10 := archsimd.LoadUint32x4Array(&mv[10])
+		m11 := archsimd.LoadUint32x4Array(&mv[11])
+		m12 := archsimd.LoadUint32x4Array(&mv[12])
+		m13 := archsimd.LoadUint32x4Array(&mv[13])
+		m14 := archsimd.LoadUint32x4Array(&mv[14])
+		m15 := archsimd.LoadUint32x4Array(&mv[15])
 		v0, v1, v2, v3, v4, v5, v6, v7 := cv0, cv1, cv2, cv3, cv4, cv5, cv6, cv7
-		v8 := archsimd.LoadUint32x4Array(&iv0Vec4Wasm)
-		v9 := archsimd.LoadUint32x4Array(&iv1Vec4Wasm)
-		v10 := archsimd.LoadUint32x4Array(&iv2Vec4Wasm)
-		v11 := archsimd.LoadUint32x4Array(&iv3Vec4Wasm)
-		v12, v13 := counters4Wasm(counter)
+		v8 := archsimd.LoadUint32x4Array(&iv0Vec4)
+		v9 := archsimd.LoadUint32x4Array(&iv1Vec4)
+		v10 := archsimd.LoadUint32x4Array(&iv2Vec4)
+		v11 := archsimd.LoadUint32x4Array(&iv3Vec4)
+		v12, v13 := counters4(counter)
 		v14 := blVec
 		v15 := flVec
 
 		// Round 0
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[0], &mv[1], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[2], &mv[3], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[4], &mv[5], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[6], &mv[7], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[8], &mv[9], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[10], &mv[11], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[12], &mv[13], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[14], &mv[15], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m0, m1, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m2, m3, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m4, m5, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m6, m7, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m8, m9, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m10, m11, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m12, m13, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m14, m15, r16, r8)
 
 		// Round 1
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[2], &mv[6], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[3], &mv[10], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[7], &mv[0], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[4], &mv[13], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[1], &mv[11], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[12], &mv[5], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[9], &mv[14], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[15], &mv[8], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m2, m6, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m3, m10, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m7, m0, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m4, m13, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m1, m11, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m12, m5, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m9, m14, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m15, m8, r16, r8)
 
 		// Round 2
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[3], &mv[4], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[10], &mv[12], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[13], &mv[2], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[7], &mv[14], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[6], &mv[5], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[9], &mv[0], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[11], &mv[15], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[8], &mv[1], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m3, m4, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m10, m12, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m13, m2, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m7, m14, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m6, m5, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m9, m0, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m11, m15, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m8, m1, r16, r8)
 
 		// Round 3
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[10], &mv[7], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[12], &mv[9], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[14], &mv[3], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[13], &mv[15], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[4], &mv[0], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[11], &mv[2], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[5], &mv[8], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[1], &mv[6], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m10, m7, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m12, m9, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m14, m3, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m13, m15, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m4, m0, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m11, m2, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m5, m8, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m1, m6, r16, r8)
 
 		// Round 4
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[12], &mv[13], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[9], &mv[11], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[15], &mv[10], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[14], &mv[8], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[7], &mv[2], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[5], &mv[3], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[0], &mv[1], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[6], &mv[4], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m12, m13, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m9, m11, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m15, m10, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m14, m8, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m7, m2, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m5, m3, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m0, m1, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m6, m4, r16, r8)
 
 		// Round 5
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[9], &mv[14], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[11], &mv[5], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[8], &mv[12], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[15], &mv[1], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[13], &mv[3], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[0], &mv[10], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[2], &mv[6], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[4], &mv[7], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m9, m14, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m11, m5, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m8, m12, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m15, m1, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m13, m3, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m0, m10, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m2, m6, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m4, m7, r16, r8)
 
 		// Round 6
-		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, &mv[11], &mv[15], r16, r8)
-		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, &mv[5], &mv[0], r16, r8)
-		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, &mv[1], &mv[9], r16, r8)
-		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, &mv[8], &mv[6], r16, r8)
-		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, &mv[14], &mv[10], r16, r8)
-		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, &mv[2], &mv[12], r16, r8)
-		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, &mv[3], &mv[4], r16, r8)
-		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, &mv[7], &mv[13], r16, r8)
+		v0, v4, v8, v12 = g4Wasm(v0, v4, v8, v12, m11, m15, r16, r8)
+		v1, v5, v9, v13 = g4Wasm(v1, v5, v9, v13, m5, m0, r16, r8)
+		v2, v6, v10, v14 = g4Wasm(v2, v6, v10, v14, m1, m9, r16, r8)
+		v3, v7, v11, v15 = g4Wasm(v3, v7, v11, v15, m8, m6, r16, r8)
+		v0, v5, v10, v15 = g4Wasm(v0, v5, v10, v15, m14, m10, r16, r8)
+		v1, v6, v11, v12 = g4Wasm(v1, v6, v11, v12, m2, m12, r16, r8)
+		v2, v7, v8, v13 = g4Wasm(v2, v7, v8, v13, m3, m4, r16, r8)
+		v3, v4, v9, v14 = g4Wasm(v3, v4, v9, v14, m7, m13, r16, r8)
 
 		r0, r1, r2, r3 := transpose4Wasm(v0.Xor(v8), v1.Xor(v9), v2.Xor(v10), v3.Xor(v11))
 		r0.ReshapeToUint8s().Store(out[0*64:])
