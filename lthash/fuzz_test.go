@@ -5,6 +5,7 @@ package lthash
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"testing"
 )
 
@@ -12,6 +13,8 @@ func FuzzLtHashOps(f *testing.F) {
 	f.Add("ctx", []byte("alpha"), []byte("beta"), int64(3), int64(-2))
 	f.Add("", []byte{}, []byte("x"), int64(0), int64(1))
 	f.Add("long-context-string-for-lthash-fuzzing-v1", make([]byte, 1025), make([]byte, 65), int64(65537), int64(-65535))
+	f.Add("extreme-weights", []byte("min-max"), []byte("wrap"), int64(math.MinInt64), int64(math.MaxInt64))
+	f.Add("wrap-32", []byte("w32"), []byte("neg"), int64(1<<32), int64(-(1<<32)-1))
 
 	f.Fuzz(func(t *testing.T, ctx string, a, b []byte, wa, wb int64) {
 		// Clamp huge fuzzer slices to keep fuzz iterations fast while exercising
@@ -52,12 +55,27 @@ func FuzzLtHashOps(f *testing.F) {
 			t.Fatal("Hash16 Subtract mismatch")
 		}
 
-		// AddString parity.
+		// AddString parity and weight additivity (including wrapping int64 wa+wb).
 		s16 := New16(ctx)
 		s16.AddString(string(a))
 		s16.Remove(a)
 		if !s16.Equal(New16(ctx)) {
 			t.Fatal("Hash16 AddString/Remove parity failed")
+		}
+		sumW16 := New16(ctx)
+		sumW16.AddWeighted(a, wa)
+		sumW16.AddWeighted(a, wb)
+		directW16 := New16(ctx)
+		directW16.AddWeighted(a, wa+wb)
+		if !sumW16.Equal(directW16) {
+			t.Fatal("Hash16 weight additivity failed")
+		}
+		ih16 := New16(ctx).NewItemHasher()
+		_, _ = ih16.Write(a)
+		stream16 := New16(ctx)
+		stream16.AddHashWeighted(ih16, wa)
+		if !stream16.Equal(partA16) {
+			t.Fatal("Hash16 NewItemHasher+AddHashWeighted mismatch")
 		}
 
 		// Binary round-trip.
@@ -95,6 +113,23 @@ func FuzzLtHashOps(f *testing.F) {
 
 		if !h32ab.Equal(h32ba) || h32ab.Checksum() != h32ba.Checksum() {
 			t.Fatal("Hash32 weighted commutativity failed")
+		}
+		sumW32 := New32(ctx)
+		sumW32.AddWeighted(a, wa)
+		sumW32.AddWeighted(a, wb)
+		directW32 := New32(ctx)
+		directW32.AddWeighted(a, wa+wb)
+		if !sumW32.Equal(directW32) {
+			t.Fatal("Hash32 weight additivity failed")
+		}
+		ih32 := New32(ctx).NewItemHasher()
+		_, _ = ih32.Write(a)
+		stream32 := New32(ctx)
+		stream32.AddHashWeighted(ih32, wa)
+		partA32 := New32(ctx)
+		partA32.AddWeighted(a, wa)
+		if !stream32.Equal(partA32) {
+			t.Fatal("Hash32 NewItemHasher+AddHashWeighted mismatch")
 		}
 
 		var ref32 [stateSize]byte

@@ -94,7 +94,7 @@ func (c *ltCore) applyBatch(items [][]byte, op batchOp) {
 	w.weighted = nil
 	w.workers = workers
 	w.op = op
-	w.dynamic = n >= workers*batchDynamicChunk*4
+	w.dynamic = n/(batchDynamicChunk*4) >= workers
 
 	if w.dynamic {
 		w.next.Store(0)
@@ -108,7 +108,7 @@ func (c *ltCore) applyBatch(items [][]byte, op batchOp) {
 		for idx := range need {
 			go runBatchStaticWorker(w, idx)
 		}
-		lo := n * need / workers
+		lo := batchSplit(n, need, workers)
 		c.applyItemsRange(&c.state, items[lo:n], op, 1)
 	}
 	w.wg.Wait()
@@ -154,7 +154,7 @@ func (c *ltCore) applyWeightedBatch(items []WeightedItem, op batchOp) {
 	w.weighted = items
 	w.workers = workers
 	w.op = op
-	w.dynamic = n >= workers*batchDynamicChunk*4
+	w.dynamic = n/(batchDynamicChunk*4) >= workers
 
 	if w.dynamic {
 		w.next.Store(0)
@@ -168,7 +168,7 @@ func (c *ltCore) applyWeightedBatch(items []WeightedItem, op batchOp) {
 		for idx := range need {
 			go runBatchStaticWorker(w, idx)
 		}
-		lo := n * need / workers
+		lo := batchSplit(n, need, workers)
 		c.applyWeightedRange(&c.state, items[lo:n], op, 1)
 	}
 	w.wg.Wait()
@@ -199,6 +199,13 @@ func workerOp(op batchOp) batchOp {
 	}
 }
 
+// batchSplit computes the idx-th partition boundary of [0, n) across workers
+// without intermediate multiplication overflow on 32-bit platforms.
+func batchSplit(n, idx, workers int) int {
+	q, r := n/workers, n%workers
+	return q*idx + min(idx, r)
+}
+
 func runBatchStaticWorker(w *batchWork, idx int) {
 	defer w.wg.Done()
 	local := &w.locals[idx]
@@ -206,14 +213,14 @@ func runBatchStaticWorker(w *batchWork, idx int) {
 	op := workerOp(w.op)
 	if w.weighted != nil {
 		n := len(w.weighted)
-		lo := n * idx / w.workers
-		hi := n * (idx + 1) / w.workers
+		lo := batchSplit(n, idx, w.workers)
+		hi := batchSplit(n, idx+1, w.workers)
 		w.core.applyWeightedRange(local, w.weighted[lo:hi], op, 1)
 		return
 	}
 	n := len(w.items)
-	lo := n * idx / w.workers
-	hi := n * (idx + 1) / w.workers
+	lo := batchSplit(n, idx, w.workers)
+	hi := batchSplit(n, idx+1, w.workers)
 	w.core.applyItemsRange(local, w.items[lo:hi], op, 1)
 }
 
@@ -228,22 +235,24 @@ func (w *batchWork) runDynamic(dst *[stateSize]byte, op batchOp) {
 	if w.weighted != nil {
 		n := len(w.weighted)
 		for {
-			start := int(w.next.Add(batchDynamicChunk) - batchDynamicChunk)
-			if start >= n {
+			start := w.next.Add(batchDynamicChunk) - batchDynamicChunk
+			if start >= int64(n) {
 				return
 			}
-			end := min(start+batchDynamicChunk, n)
-			w.core.applyWeightedRange(dst, w.weighted[start:end], op, 1)
+			lo := int(start)
+			hi := lo + min(batchDynamicChunk, n-lo)
+			w.core.applyWeightedRange(dst, w.weighted[lo:hi], op, 1)
 		}
 	}
 	n := len(w.items)
 	for {
-		start := int(w.next.Add(batchDynamicChunk) - batchDynamicChunk)
-		if start >= n {
+		start := w.next.Add(batchDynamicChunk) - batchDynamicChunk
+		if start >= int64(n) {
 			return
 		}
-		end := min(start+batchDynamicChunk, n)
-		w.core.applyItemsRange(dst, w.items[start:end], op, 1)
+		lo := int(start)
+		hi := lo + min(batchDynamicChunk, n-lo)
+		w.core.applyItemsRange(dst, w.items[lo:hi], op, 1)
 	}
 }
 

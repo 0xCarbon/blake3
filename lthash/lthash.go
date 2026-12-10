@@ -306,8 +306,11 @@ func (h *Hash16) AddString(s string) {
 }
 
 // AddHash inserts the item represented by the streaming BLAKE3 hasher ih into
-// the multiset without mutating ih.
+// the multiset without mutating ih. It panics if ih is nil.
 func (h *Hash16) AddHash(ih *blake3.Hasher) {
+	if ih == nil {
+		panic("lthash: nil item hasher")
+	}
 	buf := xofBufPool.Get().(*[stateSize]byte)
 	expandHash(buf, ih)
 	add16(&h.core.state, buf)
@@ -326,8 +329,11 @@ func (h *Hash16) RemoveString(s string) {
 }
 
 // RemoveHash deletes one occurrence of the item represented by ih from the
-// multiset without mutating ih.
+// multiset without mutating ih. It panics if ih is nil.
 func (h *Hash16) RemoveHash(ih *blake3.Hasher) {
+	if ih == nil {
+		panic("lthash: nil item hasher")
+	}
 	buf := xofBufPool.Get().(*[stateSize]byte)
 	expandHash(buf, ih)
 	sub16(&h.core.state, buf)
@@ -352,8 +358,11 @@ func (h *Hash16) AddWeighted(item []byte, weight int64) {
 }
 
 // AddHashWeighted adds the item represented by ih with signed multiplicity
-// weight in O(1) time without mutating ih.
+// weight in O(1) time without mutating ih. It panics if ih is nil.
 func (h *Hash16) AddHashWeighted(ih *blake3.Hasher, weight int64) {
+	if ih == nil {
+		panic("lthash: nil item hasher")
+	}
 	w := uint16(weight)
 	switch w {
 	case 0:
@@ -514,8 +523,11 @@ func (h *Hash32) AddString(s string) {
 }
 
 // AddHash inserts the item represented by the streaming BLAKE3 hasher ih into
-// the multiset without mutating ih.
+// the multiset without mutating ih. It panics if ih is nil.
 func (h *Hash32) AddHash(ih *blake3.Hasher) {
+	if ih == nil {
+		panic("lthash: nil item hasher")
+	}
 	buf := xofBufPool.Get().(*[stateSize]byte)
 	expandHash(buf, ih)
 	add32(&h.core.state, buf)
@@ -534,8 +546,11 @@ func (h *Hash32) RemoveString(s string) {
 }
 
 // RemoveHash deletes one occurrence of the item represented by ih from the
-// multiset without mutating ih.
+// multiset without mutating ih. It panics if ih is nil.
 func (h *Hash32) RemoveHash(ih *blake3.Hasher) {
+	if ih == nil {
+		panic("lthash: nil item hasher")
+	}
 	buf := xofBufPool.Get().(*[stateSize]byte)
 	expandHash(buf, ih)
 	sub32(&h.core.state, buf)
@@ -560,8 +575,11 @@ func (h *Hash32) AddWeighted(item []byte, weight int64) {
 }
 
 // AddHashWeighted adds the item represented by ih with signed multiplicity
-// weight in O(1) time without mutating ih.
+// weight in O(1) time without mutating ih. It panics if ih is nil.
 func (h *Hash32) AddHashWeighted(ih *blake3.Hasher, weight int64) {
+	if ih == nil {
+		panic("lthash: nil item hasher")
+	}
 	w := uint32(weight)
 	switch w {
 	case 0:
