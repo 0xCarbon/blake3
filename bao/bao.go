@@ -30,6 +30,15 @@ import (
 
 const maxGroup = 53 // 1024 << 53 == 1 << 63 (largest groupSize fitting in uint64)
 
+// emptyRoot is the 256-bit BLAKE3 root hash of the empty input (0 bytes),
+// used by O(1) dataLen == 0 authentication paths.
+var emptyRoot = [32]byte{
+	0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6,
+	0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
+	0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
+	0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
+}
+
 var (
 	errInvalidGroup    = errors.New("bao: invalid group")
 	errInvalidSlice    = errors.New("invalid slice length")
@@ -38,14 +47,50 @@ var (
 	errNilDataReader   = errors.New("bao: nil data reader")
 )
 
-func matchParent(src []byte, l, r [8]uint32) bool {
-	return core.BytesToCV(src[0:32]) == l && core.BytesToCV(src[32:64]) == r
+func cvEqual(a, b *[8]uint32) bool {
+	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] &&
+		a[4] == b[4] && a[5] == b[5] && a[6] == b[6] && a[7] == b[7]
 }
 
-func putParent(dst []byte, l, r [8]uint32) {
+func matchParent(src []byte, l, r *[8]uint32) bool {
+	_ = src[63]
+	d := (binary.LittleEndian.Uint32(src[0:4]) ^ l[0]) |
+		(binary.LittleEndian.Uint32(src[4:8]) ^ l[1]) |
+		(binary.LittleEndian.Uint32(src[8:12]) ^ l[2]) |
+		(binary.LittleEndian.Uint32(src[12:16]) ^ l[3]) |
+		(binary.LittleEndian.Uint32(src[16:20]) ^ l[4]) |
+		(binary.LittleEndian.Uint32(src[20:24]) ^ l[5]) |
+		(binary.LittleEndian.Uint32(src[24:28]) ^ l[6]) |
+		(binary.LittleEndian.Uint32(src[28:32]) ^ l[7]) |
+		(binary.LittleEndian.Uint32(src[32:36]) ^ r[0]) |
+		(binary.LittleEndian.Uint32(src[36:40]) ^ r[1]) |
+		(binary.LittleEndian.Uint32(src[40:44]) ^ r[2]) |
+		(binary.LittleEndian.Uint32(src[44:48]) ^ r[3]) |
+		(binary.LittleEndian.Uint32(src[48:52]) ^ r[4]) |
+		(binary.LittleEndian.Uint32(src[52:56]) ^ r[5]) |
+		(binary.LittleEndian.Uint32(src[56:60]) ^ r[6]) |
+		(binary.LittleEndian.Uint32(src[60:64]) ^ r[7])
+	return d == 0
+}
+
+func putParent(dst []byte, l, r *[8]uint32) {
 	_ = dst[63]
-	core.PutCV(dst[0:32], l)
-	core.PutCV(dst[32:64], r)
+	binary.LittleEndian.PutUint32(dst[0:4], l[0])
+	binary.LittleEndian.PutUint32(dst[4:8], l[1])
+	binary.LittleEndian.PutUint32(dst[8:12], l[2])
+	binary.LittleEndian.PutUint32(dst[12:16], l[3])
+	binary.LittleEndian.PutUint32(dst[16:20], l[4])
+	binary.LittleEndian.PutUint32(dst[20:24], l[5])
+	binary.LittleEndian.PutUint32(dst[24:28], l[6])
+	binary.LittleEndian.PutUint32(dst[28:32], l[7])
+	binary.LittleEndian.PutUint32(dst[32:36], r[0])
+	binary.LittleEndian.PutUint32(dst[36:40], r[1])
+	binary.LittleEndian.PutUint32(dst[40:44], r[2])
+	binary.LittleEndian.PutUint32(dst[44:48], r[3])
+	binary.LittleEndian.PutUint32(dst[48:52], r[4])
+	binary.LittleEndian.PutUint32(dst[52:56], r[5])
+	binary.LittleEndian.PutUint32(dst[56:60], r[6])
+	binary.LittleEndian.PutUint32(dst[60:64], r[7])
 }
 
 // leftSplit returns the largest power of two strictly less than bufLen.
@@ -55,30 +100,27 @@ func leftSplit(bufLen uint64) uint64 {
 }
 
 // validateGroup checks that 0 <= group <= 53 and returns the leaf group size
-// (1024 << group) without shift overflow or division-by-zero hazards.
-func validateGroup(group int) (uint64, bool) {
-	if group < 0 || group > maxGroup {
-		return 0, false
+// (1024 << group) and its power-of-two shift (10 + group, in [10, 63]) without
+// shift overflow or division-by-zero hazards.
+func validateGroup(group int) (groupSize uint64, groupShift uint, ok bool) {
+	if uint(group) > maxGroup {
+		return 0, 0, false
 	}
-	return uint64(core.ChunkSize) << uint(group), true
+	shift := uint(10 + group)
+	return uint64(1) << shift, shift, true
 }
 
 // subtreeEncodedSize returns the encoded byte length (excluding the 8-byte
 // header) for a Bao subtree covering dataLen bytes, guarding against uint64
-// arithmetic overflow on untrusted headers.
-func subtreeEncodedSize(dataLen, groupSize uint64, outboard bool) (uint64, bool) {
-	if groupSize == 0 {
-		return 0, false
-	}
+// arithmetic overflow on untrusted headers. Caller must pass a validated
+// groupShift in [10, 63] from validateGroup.
+func subtreeEncodedSize(dataLen uint64, groupShift uint, outboard bool) (uint64, bool) {
 	if dataLen == 0 {
 		return 0, true
 	}
-	groups := (dataLen-1)/groupSize + 1
-	parents := groups - 1
-	if parents > math.MaxUint64/64 {
-		return 0, false
-	}
-	size := parents * 64
+	// Since groupShift >= 10, parents == (dataLen-1)>>groupShift <= (1<<54)-1,
+	// so parents*64 == parents<<6 <= (1<<60)-64 and cannot overflow uint64.
+	size := ((dataLen - 1) >> (groupShift & 63)) << 6
 	if !outboard {
 		if size > math.MaxUint64-dataLen {
 			return 0, false
@@ -90,8 +132,8 @@ func subtreeEncodedSize(dataLen, groupSize uint64, outboard bool) (uint64, bool)
 
 // encodedSizeU64 returns the total Bao encoded size including the 8-byte
 // little-endian length prefix, guarding against uint64 overflow.
-func encodedSizeU64(dataLen, groupSize uint64, outboard bool) (uint64, bool) {
-	sub, ok := subtreeEncodedSize(dataLen, groupSize, outboard)
+func encodedSizeU64(dataLen uint64, groupShift uint, outboard bool) (uint64, bool) {
+	sub, ok := subtreeEncodedSize(dataLen, groupShift, outboard)
 	if !ok || sub > math.MaxUint64-8 {
 		return 0, false
 	}
@@ -134,17 +176,31 @@ func nodeOverlaps(pos, bufLen, effStart, effEnd uint64) bool {
 }
 
 func compressGroup(p []byte, counter uint64) core.Node {
+	if len(p) <= core.ChunkSize {
+		return core.CompressChunk(p, &core.IV, counter, 0)
+	}
 	return core.CompressTree(p, &core.IV, counter, 0, 1)
+}
+
+// verifyLeafGroup hashes a single leaf group and checks its chaining value.
+// Kept out of recursive verifier frames so parent traversal stays compact.
+//
+//go:noinline
+func verifyLeafGroup(p []byte, counter uint64, flags uint32, cv [8]uint32) bool {
+	n := compressGroup(p, counter)
+	n.Flags |= flags
+	got := core.ChainingValue(n)
+	return cvEqual(&got, &cv)
 }
 
 // EncodedSize returns the size of a Bao encoding for the provided quantity
 // of data.
 func EncodedSize(dataLen int, group int, outboard bool) int {
-	groupSize, ok := validateGroup(group)
+	_, groupShift, ok := validateGroup(group)
 	if !ok || dataLen < 0 {
 		return 0
 	}
-	sz, ok := encodedSizeU64(uint64(dataLen), groupSize, outboard)
+	sz, ok := encodedSizeU64(uint64(dataLen), groupShift, outboard)
 	if !ok || sz > math.MaxInt {
 		return 0
 	}
@@ -171,49 +227,49 @@ func encodeSubtree16Buf(dst, data []byte, group int, counter uint64, flags uint3
 	if group == 0 {
 		if outboard {
 			_ = dst[15*64-1]
-			putParent(dst[0*64:], lvls.lvl0[0], lvls.lvl0[1])
-			putParent(dst[1*64:], lvls.lvl1[0], lvls.lvl1[1])
-			putParent(dst[2*64:], lvls.lvl2[0], lvls.lvl2[1])
-			putParent(dst[3*64:], lvls.lvl3[0], lvls.lvl3[1])
-			putParent(dst[4*64:], lvls.lvl3[2], lvls.lvl3[3])
-			putParent(dst[5*64:], lvls.lvl2[2], lvls.lvl2[3])
-			putParent(dst[6*64:], lvls.lvl3[4], lvls.lvl3[5])
-			putParent(dst[7*64:], lvls.lvl3[6], lvls.lvl3[7])
-			putParent(dst[8*64:], lvls.lvl1[2], lvls.lvl1[3])
-			putParent(dst[9*64:], lvls.lvl2[4], lvls.lvl2[5])
-			putParent(dst[10*64:], lvls.lvl3[8], lvls.lvl3[9])
-			putParent(dst[11*64:], lvls.lvl3[10], lvls.lvl3[11])
-			putParent(dst[12*64:], lvls.lvl2[6], lvls.lvl2[7])
-			putParent(dst[13*64:], lvls.lvl3[12], lvls.lvl3[13])
-			putParent(dst[14*64:], lvls.lvl3[14], lvls.lvl3[15])
+			putParent(dst[0*64:], &lvls.lvl0[0], &lvls.lvl0[1])
+			putParent(dst[1*64:], &lvls.lvl1[0], &lvls.lvl1[1])
+			putParent(dst[2*64:], &lvls.lvl2[0], &lvls.lvl2[1])
+			putParent(dst[3*64:], &lvls.lvl3[0], &lvls.lvl3[1])
+			putParent(dst[4*64:], &lvls.lvl3[2], &lvls.lvl3[3])
+			putParent(dst[5*64:], &lvls.lvl2[2], &lvls.lvl2[3])
+			putParent(dst[6*64:], &lvls.lvl3[4], &lvls.lvl3[5])
+			putParent(dst[7*64:], &lvls.lvl3[6], &lvls.lvl3[7])
+			putParent(dst[8*64:], &lvls.lvl1[2], &lvls.lvl1[3])
+			putParent(dst[9*64:], &lvls.lvl2[4], &lvls.lvl2[5])
+			putParent(dst[10*64:], &lvls.lvl3[8], &lvls.lvl3[9])
+			putParent(dst[11*64:], &lvls.lvl3[10], &lvls.lvl3[11])
+			putParent(dst[12*64:], &lvls.lvl2[6], &lvls.lvl2[7])
+			putParent(dst[13*64:], &lvls.lvl3[12], &lvls.lvl3[13])
+			putParent(dst[14*64:], &lvls.lvl3[14], &lvls.lvl3[15])
 			return rootCV, 15 * 64
 		}
 		// Combined group=0: 15 parents + 16 chunks = 17344 bytes.
 		const total = 15*64 + 16*core.ChunkSize
 		_ = dst[total-1]
 		_ = data[16*core.ChunkSize-1]
-		putParent(dst[0:], lvls.lvl0[0], lvls.lvl0[1])
-		putParent(dst[64:], lvls.lvl1[0], lvls.lvl1[1])
-		putParent(dst[128:], lvls.lvl2[0], lvls.lvl2[1])
-		putParent(dst[192:], lvls.lvl3[0], lvls.lvl3[1])
+		putParent(dst[0:], &lvls.lvl0[0], &lvls.lvl0[1])
+		putParent(dst[64:], &lvls.lvl1[0], &lvls.lvl1[1])
+		putParent(dst[128:], &lvls.lvl2[0], &lvls.lvl2[1])
+		putParent(dst[192:], &lvls.lvl3[0], &lvls.lvl3[1])
 		copy(dst[256:256+2048], data[0:2048])
-		putParent(dst[2304:], lvls.lvl3[2], lvls.lvl3[3])
+		putParent(dst[2304:], &lvls.lvl3[2], &lvls.lvl3[3])
 		copy(dst[2368:2368+2048], data[2048:4096])
-		putParent(dst[4416:], lvls.lvl2[2], lvls.lvl2[3])
-		putParent(dst[4480:], lvls.lvl3[4], lvls.lvl3[5])
+		putParent(dst[4416:], &lvls.lvl2[2], &lvls.lvl2[3])
+		putParent(dst[4480:], &lvls.lvl3[4], &lvls.lvl3[5])
 		copy(dst[4544:4544+2048], data[4096:6144])
-		putParent(dst[6592:], lvls.lvl3[6], lvls.lvl3[7])
+		putParent(dst[6592:], &lvls.lvl3[6], &lvls.lvl3[7])
 		copy(dst[6656:6656+2048], data[6144:8192])
-		putParent(dst[8704:], lvls.lvl1[2], lvls.lvl1[3])
-		putParent(dst[8768:], lvls.lvl2[4], lvls.lvl2[5])
-		putParent(dst[8832:], lvls.lvl3[8], lvls.lvl3[9])
+		putParent(dst[8704:], &lvls.lvl1[2], &lvls.lvl1[3])
+		putParent(dst[8768:], &lvls.lvl2[4], &lvls.lvl2[5])
+		putParent(dst[8832:], &lvls.lvl3[8], &lvls.lvl3[9])
 		copy(dst[8896:8896+2048], data[8192:10240])
-		putParent(dst[10944:], lvls.lvl3[10], lvls.lvl3[11])
+		putParent(dst[10944:], &lvls.lvl3[10], &lvls.lvl3[11])
 		copy(dst[11008:11008+2048], data[10240:12288])
-		putParent(dst[13056:], lvls.lvl2[6], lvls.lvl2[7])
-		putParent(dst[13120:], lvls.lvl3[12], lvls.lvl3[13])
+		putParent(dst[13056:], &lvls.lvl2[6], &lvls.lvl2[7])
+		putParent(dst[13120:], &lvls.lvl3[12], &lvls.lvl3[13])
 		copy(dst[13184:13184+2048], data[12288:14336])
-		putParent(dst[15232:], lvls.lvl3[14], lvls.lvl3[15])
+		putParent(dst[15232:], &lvls.lvl3[14], &lvls.lvl3[15])
 		copy(dst[15296:15296+2048], data[14336:16384])
 		return rootCV, total
 	}
@@ -228,16 +284,16 @@ func emitPreorderLevels(
 	depth, maxDepth, idx, groupSize int,
 	outboard bool,
 ) int {
-	var l, r [8]uint32
+	var l, r *[8]uint32
 	switch depth {
 	case 0:
-		l, r = lvls.lvl0[2*idx], lvls.lvl0[2*idx+1]
+		l, r = &lvls.lvl0[2*idx], &lvls.lvl0[2*idx+1]
 	case 1:
-		l, r = lvls.lvl1[2*idx], lvls.lvl1[2*idx+1]
+		l, r = &lvls.lvl1[2*idx], &lvls.lvl1[2*idx+1]
 	case 2:
-		l, r = lvls.lvl2[2*idx], lvls.lvl2[2*idx+1]
+		l, r = &lvls.lvl2[2*idx], &lvls.lvl2[2*idx+1]
 	case 3:
-		l, r = lvls.lvl3[2*idx], lvls.lvl3[2*idx+1]
+		l, r = &lvls.lvl3[2*idx], &lvls.lvl3[2*idx+1]
 	}
 	putParent(dst[:64], l, r)
 	pos := 64
@@ -287,7 +343,7 @@ func encodeSubtree2Buf(dst, data []byte, counter uint64, flags uint32, outboard 
 	var cur [core.MaxSIMD][8]uint32
 	core.CompressChunks(&cur, data, 2, &core.IV, counter, 0)
 	rootCV := core.ChainingValue(core.ParentNode(cur[0], cur[1], &core.IV, flags))
-	putParent(dst[:64], cur[0], cur[1])
+	putParent(dst[:64], &cur[0], &cur[1])
 	pos := 64
 	if !outboard {
 		pos += copy(dst[64:], data[:2*core.ChunkSize])
@@ -296,9 +352,10 @@ func encodeSubtree2Buf(dst, data []byte, counter uint64, flags uint32, outboard 
 }
 
 // encodeSlice encodes data[:bufLen] into dst starting at byte 0, returning the
-// root CV. dst must have length >= subtreeEncodedSize(len(data), groupSize, outboard).
+// root CV. dst must have length >= subtreeEncodedSize(len(data), groupShift, outboard).
 func encodeSlice(dst, data []byte, group int, counter uint64, flags uint32, outboard bool) [8]uint32 {
-	groupSize := uint64(core.ChunkSize) << uint(group)
+	groupShift := uint(10 + group)
+	groupSize := uint64(1) << (groupShift & 63)
 	bufLen := uint64(len(data))
 	if bufLen <= groupSize {
 		if !outboard {
@@ -325,10 +382,10 @@ func encodeSlice(dst, data []byte, group int, counter uint64, flags uint32, outb
 		return cv
 	}
 	mid := leftSplit(bufLen)
-	llen, _ := subtreeEncodedSize(mid, groupSize, outboard)
+	llen, _ := subtreeEncodedSize(mid, groupShift, outboard)
 	l := encodeSlice(dst[64:64+llen], data[:mid], group, counter, 0, outboard)
 	r := encodeSlice(dst[64+llen:], data[mid:], group, counter+mid/core.ChunkSize, 0, outboard)
-	putParent(dst[:64], l, r)
+	putParent(dst[:64], &l, &r)
 	return core.ChainingValue(core.ParentNode(l, r, &core.IV, flags))
 }
 
@@ -358,7 +415,7 @@ var encodeOut16Pool = sync.Pool{
 // Note that dst is not written sequentially, and therefore must be initialized
 // with sufficient capacity to hold the encoding; see EncodedSize.
 func Encode(dst io.WriterAt, data io.Reader, dataLen int64, group int, outboard bool) ([32]byte, error) {
-	groupSize, ok := validateGroup(group)
+	groupSize, groupShift, ok := validateGroup(group)
 	if !ok {
 		return [32]byte{}, errInvalidGroup
 	}
@@ -366,7 +423,7 @@ func Encode(dst io.WriterAt, data io.Reader, dataLen int64, group int, outboard 
 		return [32]byte{}, errNegativeDataLen
 	}
 	uDataLen := uint64(dataLen)
-	if _, ok := encodedSizeU64(uDataLen, groupSize, outboard); !ok {
+	if _, ok := encodedSizeU64(uDataLen, groupShift, outboard); !ok {
 		return [32]byte{}, errInvalidSlice
 	}
 	pooled := ioBuf16Pool.Get().(*[ioBufTotalSize]byte)
@@ -444,7 +501,7 @@ func Encode(dst io.WriterAt, data io.Reader, dataLen int64, group int, outboard 
 			llen += mid
 		}
 		rchildren, r := rec(bufLen-mid, 0, off+64+llen)
-		putParent(parentBuf, l, r)
+		putParent(parentBuf, &l, &r)
 		write(parentBuf, off)
 		return 2 + lchildren + rchildren, core.ChainingValue(core.ParentNode(l, r, &core.IV, flags))
 	}
@@ -480,42 +537,42 @@ func verifySubtree16Group0(data, outboard []byte, cv [8]uint32, counter uint64, 
 		if core.CompressSubtree16Combined(&lvls.lvl0, &lvls.lvl1, &lvls.lvl2, &lvls.lvl3, outboard, counter, flags) != cv {
 			return false
 		}
-		return matchParent(outboard[0:], lvls.lvl0[0], lvls.lvl0[1]) &&
-			matchParent(outboard[64:], lvls.lvl1[0], lvls.lvl1[1]) &&
-			matchParent(outboard[128:], lvls.lvl2[0], lvls.lvl2[1]) &&
-			matchParent(outboard[192:], lvls.lvl3[0], lvls.lvl3[1]) &&
-			matchParent(outboard[2304:], lvls.lvl3[2], lvls.lvl3[3]) &&
-			matchParent(outboard[4416:], lvls.lvl2[2], lvls.lvl2[3]) &&
-			matchParent(outboard[4480:], lvls.lvl3[4], lvls.lvl3[5]) &&
-			matchParent(outboard[6592:], lvls.lvl3[6], lvls.lvl3[7]) &&
-			matchParent(outboard[8704:], lvls.lvl1[2], lvls.lvl1[3]) &&
-			matchParent(outboard[8768:], lvls.lvl2[4], lvls.lvl2[5]) &&
-			matchParent(outboard[8832:], lvls.lvl3[8], lvls.lvl3[9]) &&
-			matchParent(outboard[10944:], lvls.lvl3[10], lvls.lvl3[11]) &&
-			matchParent(outboard[13056:], lvls.lvl2[6], lvls.lvl2[7]) &&
-			matchParent(outboard[13120:], lvls.lvl3[12], lvls.lvl3[13]) &&
-			matchParent(outboard[15232:], lvls.lvl3[14], lvls.lvl3[15])
+		return matchParent(outboard[0:], &lvls.lvl0[0], &lvls.lvl0[1]) &&
+			matchParent(outboard[64:], &lvls.lvl1[0], &lvls.lvl1[1]) &&
+			matchParent(outboard[128:], &lvls.lvl2[0], &lvls.lvl2[1]) &&
+			matchParent(outboard[192:], &lvls.lvl3[0], &lvls.lvl3[1]) &&
+			matchParent(outboard[2304:], &lvls.lvl3[2], &lvls.lvl3[3]) &&
+			matchParent(outboard[4416:], &lvls.lvl2[2], &lvls.lvl2[3]) &&
+			matchParent(outboard[4480:], &lvls.lvl3[4], &lvls.lvl3[5]) &&
+			matchParent(outboard[6592:], &lvls.lvl3[6], &lvls.lvl3[7]) &&
+			matchParent(outboard[8704:], &lvls.lvl1[2], &lvls.lvl1[3]) &&
+			matchParent(outboard[8768:], &lvls.lvl2[4], &lvls.lvl2[5]) &&
+			matchParent(outboard[8832:], &lvls.lvl3[8], &lvls.lvl3[9]) &&
+			matchParent(outboard[10944:], &lvls.lvl3[10], &lvls.lvl3[11]) &&
+			matchParent(outboard[13056:], &lvls.lvl2[6], &lvls.lvl2[7]) &&
+			matchParent(outboard[13120:], &lvls.lvl3[12], &lvls.lvl3[13]) &&
+			matchParent(outboard[15232:], &lvls.lvl3[14], &lvls.lvl3[15])
 	}
 
 	_ = outboard[15*64-1]
 	if core.CompressSubtree16(&lvls.lvl0, &lvls.lvl1, &lvls.lvl2, &lvls.lvl3, data, counter, flags) != cv {
 		return false
 	}
-	return matchParent(outboard[0*64:], lvls.lvl0[0], lvls.lvl0[1]) &&
-		matchParent(outboard[1*64:], lvls.lvl1[0], lvls.lvl1[1]) &&
-		matchParent(outboard[2*64:], lvls.lvl2[0], lvls.lvl2[1]) &&
-		matchParent(outboard[3*64:], lvls.lvl3[0], lvls.lvl3[1]) &&
-		matchParent(outboard[4*64:], lvls.lvl3[2], lvls.lvl3[3]) &&
-		matchParent(outboard[5*64:], lvls.lvl2[2], lvls.lvl2[3]) &&
-		matchParent(outboard[6*64:], lvls.lvl3[4], lvls.lvl3[5]) &&
-		matchParent(outboard[7*64:], lvls.lvl3[6], lvls.lvl3[7]) &&
-		matchParent(outboard[8*64:], lvls.lvl1[2], lvls.lvl1[3]) &&
-		matchParent(outboard[9*64:], lvls.lvl2[4], lvls.lvl2[5]) &&
-		matchParent(outboard[10*64:], lvls.lvl3[8], lvls.lvl3[9]) &&
-		matchParent(outboard[11*64:], lvls.lvl3[10], lvls.lvl3[11]) &&
-		matchParent(outboard[12*64:], lvls.lvl2[6], lvls.lvl2[7]) &&
-		matchParent(outboard[13*64:], lvls.lvl3[12], lvls.lvl3[13]) &&
-		matchParent(outboard[14*64:], lvls.lvl3[14], lvls.lvl3[15])
+	return matchParent(outboard[0*64:], &lvls.lvl0[0], &lvls.lvl0[1]) &&
+		matchParent(outboard[1*64:], &lvls.lvl1[0], &lvls.lvl1[1]) &&
+		matchParent(outboard[2*64:], &lvls.lvl2[0], &lvls.lvl2[1]) &&
+		matchParent(outboard[3*64:], &lvls.lvl3[0], &lvls.lvl3[1]) &&
+		matchParent(outboard[4*64:], &lvls.lvl3[2], &lvls.lvl3[3]) &&
+		matchParent(outboard[5*64:], &lvls.lvl2[2], &lvls.lvl2[3]) &&
+		matchParent(outboard[6*64:], &lvls.lvl3[4], &lvls.lvl3[5]) &&
+		matchParent(outboard[7*64:], &lvls.lvl3[6], &lvls.lvl3[7]) &&
+		matchParent(outboard[8*64:], &lvls.lvl1[2], &lvls.lvl1[3]) &&
+		matchParent(outboard[9*64:], &lvls.lvl2[4], &lvls.lvl2[5]) &&
+		matchParent(outboard[10*64:], &lvls.lvl3[8], &lvls.lvl3[9]) &&
+		matchParent(outboard[11*64:], &lvls.lvl3[10], &lvls.lvl3[11]) &&
+		matchParent(outboard[12*64:], &lvls.lvl2[6], &lvls.lvl2[7]) &&
+		matchParent(outboard[13*64:], &lvls.lvl3[12], &lvls.lvl3[13]) &&
+		matchParent(outboard[14*64:], &lvls.lvl3[14], &lvls.lvl3[15])
 }
 
 func extractPreorderLeaves(leafBuf, enc []byte, depth, maxDepth, groupSize int, obPos, leafPos *int) {
@@ -538,16 +595,16 @@ func matchPreorderLevels(
 	combined bool,
 	obPos *int,
 ) bool {
-	var l, r [8]uint32
+	var l, r *[8]uint32
 	switch depth {
 	case 0:
-		l, r = lvls.lvl0[2*idx], lvls.lvl0[2*idx+1]
+		l, r = &lvls.lvl0[2*idx], &lvls.lvl0[2*idx+1]
 	case 1:
-		l, r = lvls.lvl1[2*idx], lvls.lvl1[2*idx+1]
+		l, r = &lvls.lvl1[2*idx], &lvls.lvl1[2*idx+1]
 	case 2:
-		l, r = lvls.lvl2[2*idx], lvls.lvl2[2*idx+1]
+		l, r = &lvls.lvl2[2*idx], &lvls.lvl2[2*idx+1]
 	case 3:
-		l, r = lvls.lvl3[2*idx], lvls.lvl3[2*idx+1]
+		l, r = &lvls.lvl3[2*idx], &lvls.lvl3[2*idx+1]
 	}
 	if !matchParent(outboard[*obPos:*obPos+64], l, r) {
 		return false
@@ -628,7 +685,7 @@ func parseAndVerifySubtreeBuf(
 // streams the verified content to dst. It returns false if verification fails.
 // If the content and tree data are interleaved, outboard should be nil.
 func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (bool, error) {
-	groupSize, ok := validateGroup(group)
+	groupSize, groupShift, ok := validateGroup(group)
 	if !ok {
 		return false, errInvalidGroup
 	}
@@ -653,9 +710,12 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 			_, err = w.Write(p)
 		}
 	}
-	readParent := func() (l, r [8]uint32) {
+	readParent := func(cv [8]uint32, flags uint32) (l, r [8]uint32, ok bool) {
 		read(outboard, parentBuf)
-		return core.BytesToCV(parentBuf[:32]), core.BytesToCV(parentBuf[32:])
+		if err != nil || core.CompressCVBlock(&core.IV, parentBuf, core.FlagParent|flags) != cv {
+			return [8]uint32{}, [8]uint32{}, false
+		}
+		return core.BytesToCV(parentBuf[:32]), core.BytesToCV(parentBuf[32:]), true
 	}
 
 	read(outboard, hdr)
@@ -832,11 +892,8 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 		// Verify internal parents top-down while reading pre-order stream.
 		var walk func(nodeCV [8]uint32, depth, idx int, nodeFlags uint32) bool
 		walk = func(nodeCV [8]uint32, depth, idx int, nodeFlags uint32) bool {
-			l, r := readParent()
-			if err != nil {
-				return false
-			}
-			if core.ChainingValue(core.ParentNode(l, r, &core.IV, nodeFlags)) != nodeCV {
+			l, r, ok := readParent(nodeCV, nodeFlags)
+			if !ok {
 				return false
 			}
 			if depth == maxDepth {
@@ -866,11 +923,11 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 			if leafRead > 0 {
 				readErr := err
 				err = nil
-				nRead := leafRead / gSize
+				nRead := leafRead >> (groupShift & 63)
 				for i := range nRead {
 					g := buf[i*gSize : (i+1)*gSize]
 					n := compressGroup(g, counter)
-					counter += uint64(gSize / core.ChunkSize)
+					counter += uint64(1) << uint(group)
 					if core.ChainingValue(n) != expected[i] {
 						return false
 					}
@@ -889,11 +946,11 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 			n, rerr := io.ReadFull(data, buf[:nChunks*core.ChunkSize])
 			if rerr != nil {
 				// Partial read: verify complete groups that arrived before EOF.
-				nComplete := n / gSize
+				nComplete := n >> (groupShift & 63)
 				for i := range nComplete {
 					g := buf[i*gSize : (i+1)*gSize]
 					node := compressGroup(g, counter)
-					counter += uint64(gSize / core.ChunkSize)
+					counter += uint64(1) << uint(group)
 					if core.ChainingValue(node) != expected[i] {
 						return false
 					}
@@ -956,13 +1013,12 @@ func Decode(dst io.Writer, data, outboard io.Reader, group int, root [32]byte) (
 		if group < 3 && bufLen == 8*core.ChunkSize {
 			return decodeSubtreeSIMD(cv, 8, flags)
 		}
-		l, r := readParent()
-		if err != nil {
+		l, r, ok := readParent(cv, flags)
+		if !ok {
 			return false
 		}
-		n := core.ParentNode(l, r, &core.IV, flags)
 		mid := leftSplit(bufLen)
-		return core.ChainingValue(n) == cv && rec(l, mid, 0) && rec(r, bufLen-mid, 0)
+		return rec(l, mid, 0) && rec(r, bufLen-mid, 0)
 	}
 
 	valid := rec(core.BytesToCV(root[:]), dataLen, core.FlagRoot)
@@ -993,16 +1049,17 @@ type encNode struct {
 // encTreeState pools all parallel Bao encoding metadata so encodeSliceParallel
 // avoids ~35.5 KiB of per-call heap allocations.
 type encTreeState struct {
-	nodes     [2*parallelBaoMaxSubtrees - 1]encNode
-	leafNodes [parallelBaoMaxSubtrees]int16
-	cvs       [parallelBaoMaxSubtrees]parallel.PaddedCV
-	numNodes  int
-	numLeaves int
-	target    uint64
-	groupSize uint64
-	outboard  bool
-	next      atomic.Uint64
-	wg        sync.WaitGroup
+	nodes      [2*parallelBaoMaxSubtrees - 1]encNode
+	leafNodes  [parallelBaoMaxSubtrees]int16
+	cvs        [parallelBaoMaxSubtrees]parallel.PaddedCV
+	numNodes   int
+	numLeaves  int
+	target     uint64
+	groupSize  uint64
+	groupShift uint
+	outboard   bool
+	next       atomic.Uint64
+	wg         sync.WaitGroup
 }
 
 var encTreeStatePool = sync.Pool{
@@ -1029,7 +1086,7 @@ func (s *encTreeState) build(d, in []byte, counter uint64, flags uint32) int16 {
 		return idx
 	}
 	mid := leftSplit(bl)
-	llen, _ := subtreeEncodedSize(mid, s.groupSize, s.outboard)
+	llen, _ := subtreeEncodedSize(mid, s.groupShift, s.outboard)
 	lIdx := s.build(d[64:64+llen], in[:mid], counter, 0)
 	rIdx := s.build(d[64+llen:], in[mid:], counter+mid/core.ChunkSize, 0)
 	s.nodes[idx] = encNode{
@@ -1079,7 +1136,8 @@ type Options struct {
 }
 
 func encodeSliceParallel(dst, data []byte, group int, outboard bool, maxThreads int) [8]uint32 {
-	groupSize := uint64(core.ChunkSize) << uint(group)
+	groupShift := uint(10 + group)
+	groupSize := uint64(1) << (groupShift & 63)
 	bufLen := uint64(len(data))
 	procs := parallel.ResolveWorkers(maxThreads)
 	if procs <= 1 || bufLen <= groupSize || bufLen < parallelBaoMinInputLen {
@@ -1097,6 +1155,7 @@ func encodeSliceParallel(dst, data []byte, group int, outboard bool, maxThreads 
 	s.numLeaves = 0
 	s.target = target
 	s.groupSize = groupSize
+	s.groupShift = groupShift
 	s.outboard = outboard
 
 	s.build(dst, data, 0, core.FlagRoot)
@@ -1131,10 +1190,10 @@ func encodeSliceParallel(dst, data []byte, group int, outboard bool, maxThreads 
 			nd.cv = s.cvs[nd.leafSlot].CV
 			continue
 		}
-		l := s.nodes[nd.leftIdx].cv
-		r := s.nodes[nd.rightIdx].cv
+		l := &s.nodes[nd.leftIdx].cv
+		r := &s.nodes[nd.rightIdx].cv
 		putParent(nd.dst[:64], l, r)
-		nd.cv = core.ChainingValue(core.ParentNode(l, r, &core.IV, nd.flags))
+		nd.cv = core.ChainingValue(core.ParentNode(*l, *r, &core.IV, nd.flags))
 	}
 	root := s.nodes[0].cv
 	clear(s.nodes[:s.numNodes])
@@ -1147,10 +1206,15 @@ func encodeSliceParallel(dst, data []byte, group int, outboard bool, maxThreads 
 // sufficient spare capacity (at least EncodedSize(len(data), o.Group, o.Outboard)),
 // no output buffer allocation occurs.
 func (o Options) EncodeAppend(dst, data []byte) ([]byte, [32]byte) {
-	if _, ok := validateGroup(o.Group); !ok {
+	_, groupShift, ok := validateGroup(o.Group)
+	if !ok {
 		panic(errInvalidGroup)
 	}
-	encSize := EncodedSize(len(data), o.Group, o.Outboard)
+	sz, ok := encodedSizeU64(uint64(len(data)), groupShift, o.Outboard)
+	if !ok || sz > math.MaxInt {
+		panic(errInvalidSlice)
+	}
+	encSize := int(sz)
 	dst = slices.Grow(dst, encSize)
 	oldLen := len(dst)
 	dst = dst[:oldLen+encSize]
@@ -1191,27 +1255,25 @@ func needsVerifyLeafBuf(group int, bufLen uint64, combined bool) bool {
 	if !combined || group >= 4 || bufLen <= uint64(core.ChunkSize)<<uint(group+1) {
 		return false
 	}
-	if group == 0 && bufLen%(16*core.ChunkSize) == 0 {
+	if group == 0 && bufLen&(16*core.ChunkSize-1) == 0 {
 		return false
 	}
 	return true
 }
 
-func verifySliceWithPool(cv [8]uint32, d, ob []byte, group int, groupSize, bufLen, counter uint64, flags uint32, combined bool) bool {
+func verifySliceWithPool(cv [8]uint32, d, ob []byte, group int, groupSize uint64, groupShift uint, bufLen, counter uint64, flags uint32, combined bool) bool {
 	var leafBuf []byte
 	if needsVerifyLeafBuf(group, bufLen, combined) {
 		pooled := ioBuf16Pool.Get().(*[ioBufTotalSize]byte)
 		defer ioBuf16Pool.Put(pooled)
 		leafBuf = pooled[:ioBufDataSize]
 	}
-	return verifySliceSerial(cv, d, ob, group, groupSize, bufLen, counter, flags, combined, leafBuf)
+	return verifySliceSerial(cv, d, ob, group, groupSize, groupShift, bufLen, counter, flags, combined, leafBuf)
 }
 
-func verifySliceSerial(cv [8]uint32, d, ob []byte, group int, groupSize, bufLen, counter uint64, flags uint32, combined bool, leafBuf []byte) bool {
+func verifySliceSerial(cv [8]uint32, d, ob []byte, group int, groupSize uint64, groupShift uint, bufLen, counter uint64, flags uint32, combined bool, leafBuf []byte) bool {
 	if bufLen <= groupSize {
-		n := compressGroup(d[:bufLen], counter)
-		n.Flags |= flags
-		return cv == core.ChainingValue(n)
+		return verifyLeafGroup(d[:bufLen], counter, flags, cv)
 	}
 	if group < 4 && bufLen == 16*core.ChunkSize {
 		return parseAndVerifySubtreeBuf(d, ob, group, 16, cv, counter, flags, combined, leafBuf)
@@ -1225,19 +1287,20 @@ func verifySliceSerial(cv [8]uint32, d, ob []byte, group int, groupSize, bufLen,
 	if group == 0 && bufLen == 2*core.ChunkSize {
 		return parseAndVerifySubtreeBuf(d, ob, group, 2, cv, counter, flags, combined, leafBuf)
 	}
-	l := core.BytesToCV(ob[0:32])
-	r := core.BytesToCV(ob[32:64])
-	if core.ChainingValue(core.ParentNode(l, r, &core.IV, flags)) != cv {
+	p := ob[:64]
+	if core.CompressCVBlock(&core.IV, p, core.FlagParent|flags) != cv {
 		return false
 	}
+	l := core.BytesToCV(p[:32])
+	r := core.BytesToCV(p[32:64])
 	mid := leftSplit(bufLen)
-	lObLen, _ := subtreeEncodedSize(mid, groupSize, !combined)
+	lObLen, _ := subtreeEncodedSize(mid, groupShift, !combined)
 	if combined {
-		return verifySliceSerial(l, ob[64:64+lObLen], ob[64:64+lObLen], group, groupSize, mid, counter, 0, true, leafBuf) &&
-			verifySliceSerial(r, ob[64+lObLen:], ob[64+lObLen:], group, groupSize, bufLen-mid, counter+mid/core.ChunkSize, 0, true, leafBuf)
+		return verifySliceSerial(l, ob[64:64+lObLen], ob[64:64+lObLen], group, groupSize, groupShift, mid, counter, 0, true, leafBuf) &&
+			verifySliceSerial(r, ob[64+lObLen:], ob[64+lObLen:], group, groupSize, groupShift, bufLen-mid, counter+mid/core.ChunkSize, 0, true, leafBuf)
 	}
-	return verifySliceSerial(l, d[:mid], ob[64:64+lObLen], group, groupSize, mid, counter, 0, false, leafBuf) &&
-		verifySliceSerial(r, d[mid:], ob[64+lObLen:], group, groupSize, bufLen-mid, counter+mid/core.ChunkSize, 0, false, leafBuf)
+	return verifySliceSerial(l, d[:mid], ob[64:64+lObLen], group, groupSize, groupShift, mid, counter, 0, false, leafBuf) &&
+		verifySliceSerial(r, d[mid:], ob[64+lObLen:], group, groupSize, groupShift, bufLen-mid, counter+mid/core.ChunkSize, 0, false, leafBuf)
 }
 
 type verifyTask struct {
@@ -1252,14 +1315,15 @@ type verifyTask struct {
 // verifyTaskState pools parallel Bao verification tasks and synchronization
 // state, eliminating ~16.1 KiB of per-call heap allocations.
 type verifyTaskState struct {
-	tasks     [parallelBaoMaxSubtrees]verifyTask
-	numTasks  int
-	target    uint64
-	groupSize uint64
-	combined  bool
-	next      atomic.Uint64
-	failed    atomic.Bool
-	wg        sync.WaitGroup
+	tasks      [parallelBaoMaxSubtrees]verifyTask
+	numTasks   int
+	target     uint64
+	groupSize  uint64
+	groupShift uint
+	combined   bool
+	next       atomic.Uint64
+	failed     atomic.Bool
+	wg         sync.WaitGroup
 }
 
 var verifyTaskStatePool = sync.Pool{
@@ -1279,13 +1343,14 @@ func (s *verifyTaskState) collect(cv [8]uint32, dataSlice, obSlice []byte, bufLe
 		s.numTasks++
 		return true
 	}
-	l := core.BytesToCV(obSlice[0:32])
-	r := core.BytesToCV(obSlice[32:64])
-	if core.ChainingValue(core.ParentNode(l, r, &core.IV, flags)) != cv {
+	p := obSlice[:64]
+	if core.CompressCVBlock(&core.IV, p, core.FlagParent|flags) != cv {
 		return false
 	}
+	l := core.BytesToCV(p[:32])
+	r := core.BytesToCV(p[32:64])
 	mid := leftSplit(bufLen)
-	lObLen, _ := subtreeEncodedSize(mid, s.groupSize, !s.combined)
+	lObLen, _ := subtreeEncodedSize(mid, s.groupShift, !s.combined)
 	if s.combined {
 		return s.collect(l, obSlice[64:64+lObLen], obSlice[64:64+lObLen], mid, counter, 0) &&
 			s.collect(r, obSlice[64+lObLen:], obSlice[64+lObLen:], bufLen-mid, counter+mid/core.ChunkSize, 0)
@@ -1300,7 +1365,7 @@ func verifyLeafStaticWorker(s *verifyTaskState, idx int, group int) {
 		return
 	}
 	t := s.tasks[idx]
-	if !verifySliceWithPool(t.cv, t.d, t.ob, group, s.groupSize, t.bufLen, t.counter, t.flags, s.combined) {
+	if !verifySliceWithPool(t.cv, t.d, t.ob, group, s.groupSize, s.groupShift, t.bufLen, t.counter, t.flags, s.combined) {
 		s.failed.Store(true)
 	}
 }
@@ -1326,7 +1391,7 @@ func verifyLeafDynamicLoop(s *verifyTaskState, group int) {
 			pooled = ioBuf16Pool.Get().(*[ioBufTotalSize]byte)
 			leafBuf = pooled[:ioBufDataSize]
 		}
-		if !verifySliceSerial(t.cv, t.d, t.ob, group, s.groupSize, t.bufLen, t.counter, t.flags, s.combined, leafBuf) {
+		if !verifySliceSerial(t.cv, t.d, t.ob, group, s.groupSize, s.groupShift, t.bufLen, t.counter, t.flags, s.combined, leafBuf) {
 			s.failed.Store(true)
 			return
 		}
@@ -1338,10 +1403,10 @@ func verifyLeafDynamicWorker(s *verifyTaskState, group int) {
 	verifyLeafDynamicLoop(s, group)
 }
 
-func verifySliceParallel(rootCV [8]uint32, d, ob []byte, group int, groupSize, dataLen uint64, combined bool, maxThreads int) bool {
+func verifySliceParallel(rootCV [8]uint32, d, ob []byte, group int, groupSize uint64, groupShift uint, dataLen uint64, combined bool, maxThreads int) bool {
 	procs := parallel.ResolveWorkers(maxThreads)
 	if procs <= 1 || dataLen <= groupSize || dataLen < parallelBaoMinInputLen {
-		return verifySliceWithPool(rootCV, d, ob, group, groupSize, dataLen, 0, core.FlagRoot, combined)
+		return verifySliceWithPool(rootCV, d, ob, group, groupSize, groupShift, dataLen, 0, core.FlagRoot, combined)
 	}
 	desired := min(procs*4, parallelBaoMaxSubtrees)
 	target := max(uint64(parallelBaoMinSubtree), (dataLen+uint64(desired)-1)/uint64(desired), groupSize)
@@ -1351,6 +1416,7 @@ func verifySliceParallel(rootCV [8]uint32, d, ob []byte, group int, groupSize, d
 	s.numTasks = 0
 	s.target = target
 	s.groupSize = groupSize
+	s.groupShift = groupShift
 	s.combined = combined
 	s.failed.Store(false)
 
@@ -1366,7 +1432,7 @@ func verifySliceParallel(rootCV [8]uint32, d, ob []byte, group int, groupSize, d
 			go verifyLeafStaticWorker(s, i, group)
 		}
 		last := s.tasks[s.numTasks-1]
-		if !s.failed.Load() && !verifySliceWithPool(last.cv, last.d, last.ob, group, groupSize, last.bufLen, last.counter, last.flags, combined) {
+		if !s.failed.Load() && !verifySliceWithPool(last.cv, last.d, last.ob, group, groupSize, groupShift, last.bufLen, last.counter, last.flags, combined) {
 			s.failed.Store(true)
 		}
 		s.wg.Wait()
@@ -1390,7 +1456,7 @@ func verifySliceParallel(rootCV [8]uint32, d, ob []byte, group int, groupSize, d
 // using o.Group and o.MaxThreads. If the content and tree data are interleaved,
 // outboard should be nil.
 func (o Options) VerifyBuf(data, outboard []byte, root [32]byte) bool {
-	groupSize, ok := validateGroup(o.Group)
+	groupSize, groupShift, ok := validateGroup(o.Group)
 	if !ok {
 		return false
 	}
@@ -1409,22 +1475,34 @@ func (o Options) VerifyBuf(data, outboard []byte, root [32]byte) bool {
 	} else if uint64(len(data)) != dataLen {
 		return false
 	}
-	subLen, ok := subtreeEncodedSize(dataLen, groupSize, !combined)
+	subLen, ok := subtreeEncodedSize(dataLen, groupShift, !combined)
 	if !ok || uint64(len(outboard)-8) != subLen {
 		return false
+	}
+	if dataLen == 0 {
+		return root == emptyRoot
+	}
+	if dataLen <= core.ChunkSize {
+		src := data
+		if combined {
+			src = outboard[8:]
+		}
+		var got [32]byte
+		core.Sum256ChunkInto(&got, src)
+		return got == root
 	}
 
 	rootCV := core.BytesToCV(root[:])
 	if dataLen >= parallelBaoMinInputLen && parallel.ResolveWorkers(o.MaxThreads) > 1 {
 		if combined {
-			return verifySliceParallel(rootCV, outboard[8:], outboard[8:], o.Group, groupSize, dataLen, true, o.MaxThreads)
+			return verifySliceParallel(rootCV, outboard[8:], outboard[8:], o.Group, groupSize, groupShift, dataLen, true, o.MaxThreads)
 		}
-		return verifySliceParallel(rootCV, data, outboard[8:], o.Group, groupSize, dataLen, false, o.MaxThreads)
+		return verifySliceParallel(rootCV, data, outboard[8:], o.Group, groupSize, groupShift, dataLen, false, o.MaxThreads)
 	}
 	if combined {
-		return verifySliceWithPool(rootCV, outboard[8:], outboard[8:], o.Group, groupSize, dataLen, 0, core.FlagRoot, true)
+		return verifySliceWithPool(rootCV, outboard[8:], outboard[8:], o.Group, groupSize, groupShift, dataLen, 0, core.FlagRoot, true)
 	}
-	return verifySliceWithPool(rootCV, data, outboard[8:], o.Group, groupSize, dataLen, 0, core.FlagRoot, false)
+	return verifySliceWithPool(rootCV, data, outboard[8:], o.Group, groupSize, groupShift, dataLen, 0, core.FlagRoot, false)
 }
 
 // VerifyBuf verifies the Bao encoding and root (i.e. BLAKE3 hash) for data.
@@ -1440,7 +1518,7 @@ func VerifyBuf(data, outboard []byte, group int, root [32]byte) bool {
 // If the encoding (outboard, or data for a combined encoding) implements
 // io.Seeker, the subtrees outside the slice are skipped instead of read.
 func ExtractSlice(dst io.Writer, data, outboard io.Reader, group int, offset uint64, length uint64) error {
-	groupSize, ok := validateGroup(group)
+	groupSize, groupShift, ok := validateGroup(group)
 	if !ok {
 		return errInvalidGroup
 	}
@@ -1503,7 +1581,7 @@ func ExtractSlice(dst io.Writer, data, outboard io.Reader, group int, offset uin
 		if err != nil {
 			return
 		} else if !inSlice && seeker != nil {
-			if subLen, ok := subtreeEncodedSize(bufLen, groupSize, !combinedEncoding); ok && subLen <= math.MaxInt64 {
+			if subLen, ok := subtreeEncodedSize(bufLen, groupShift, !combinedEncoding); ok && subLen <= math.MaxInt64 {
 				skip(subLen)
 				return
 			}
@@ -1527,7 +1605,7 @@ func ExtractSlice(dst io.Writer, data, outboard io.Reader, group int, offset uin
 // given offset and length, and streams verified content to dst. It returns
 // false if verification fails.
 func DecodeSlice(dst io.Writer, data io.Reader, group int, offset, length uint64, root [32]byte) (bool, error) {
-	groupSize, ok := validateGroup(group)
+	groupSize, _, ok := validateGroup(group)
 	if !ok {
 		return false, errInvalidGroup
 	}
@@ -1559,11 +1637,14 @@ func DecodeSlice(dst io.Writer, data io.Reader, group int, offset, length uint64
 		}
 		return buf[:n]
 	}
-	readParent := func() (l, r [8]uint32) {
+	readParent := func(cv [8]uint32, flags uint32) (l, r [8]uint32, ok bool) {
 		if err == nil {
 			_, err = io.ReadFull(data, parentBuf)
 		}
-		return core.BytesToCV(parentBuf[:32]), core.BytesToCV(parentBuf[32:])
+		if err != nil || core.CompressCVBlock(&core.IV, parentBuf, core.FlagParent|flags) != cv {
+			return [8]uint32{}, [8]uint32{}, false
+		}
+		return core.BytesToCV(parentBuf[:32]), core.BytesToCV(parentBuf[32:]), true
 	}
 	write := func(p []byte) {
 		if err == nil && len(p) > 0 {
@@ -1600,13 +1681,12 @@ func DecodeSlice(dst io.Writer, data io.Reader, group int, offset, length uint64
 			}
 			return valid
 		}
-		l, r := readParent()
-		if err != nil {
+		l, r, ok := readParent(cv, flags)
+		if !ok {
 			return false
 		}
-		n := core.ParentNode(l, r, &core.IV, flags)
 		mid := leftSplit(bufLen)
-		return core.ChainingValue(n) == cv && rec(l, pos, mid, 0) && rec(r, pos+mid, bufLen-mid, 0)
+		return rec(l, pos, mid, 0) && rec(r, pos+mid, bufLen-mid, 0)
 	}
 
 	valid := rec(core.BytesToCV(root[:]), 0, dataLen, core.FlagRoot)
@@ -1620,6 +1700,7 @@ type sliceVerifier struct {
 	group     int
 	groupSize uint64
 	offset    uint64
+	end       uint64
 	length    uint64
 	effStart  uint64
 	effEnd    uint64
@@ -1636,9 +1717,7 @@ func (sv *sliceVerifier) getLeafBuf() []byte {
 }
 
 func (sv *sliceVerifier) verifyCompleteSubtree(nChunks int, cv [8]uint32, pos uint64, flags uint32) bool {
-	bufLen := uint64(nChunks) * core.ChunkSize
-	subLenU64, _ := subtreeEncodedSize(bufLen, sv.groupSize, false)
-	subLen := int(subLenU64)
+	subLen := ((nChunks>>sv.group)-1)*64 + nChunks*core.ChunkSize
 	if len(sv.data)-sv.inPos < subLen {
 		return false
 	}
@@ -1669,59 +1748,85 @@ func (sv *sliceVerifier) verifyCompleteSubtree(nChunks int, cv [8]uint32, pos ui
 	return true
 }
 
+func (sv *sliceVerifier) verifyLeaf(cv [8]uint32, pos, bufLen uint64, flags uint32) bool {
+	if bufLen > uint64(len(sv.data)-sv.inPos) {
+		return false
+	}
+	g := sv.data[sv.inPos : sv.inPos+int(bufLen)]
+	sv.inPos += int(bufLen)
+	if !verifyLeafGroup(g, pos/core.ChunkSize, flags, cv) {
+		return false
+	}
+	if sv.length > 0 {
+		p := g
+		if pos+bufLen > sv.end {
+			p = p[:sv.end-pos]
+		}
+		if pos < sv.offset {
+			p = p[sv.offset-pos:]
+		}
+		sv.out = append(sv.out, p...)
+	}
+	return true
+}
+
+// verify authenticates the subtree [pos, pos+bufLen) against cv.
+// Caller guarantees [pos, pos+bufLen) overlaps [sv.effStart, sv.effEnd) with bufLen > 0.
 func (sv *sliceVerifier) verify(cv [8]uint32, pos, bufLen uint64, flags uint32) bool {
-	if !nodeOverlaps(pos, bufLen, sv.effStart, sv.effEnd) {
-		return true
-	}
-	if bufLen <= sv.groupSize {
-		if bufLen > uint64(len(sv.data)-sv.inPos) {
+	for {
+		if bufLen <= sv.groupSize {
+			return sv.verifyLeaf(cv, pos, bufLen, flags)
+		}
+		// Fast paths: complete 16-, 8-, 4-, or 2-chunk subtree contained entirely
+		// within [offset, offset+length).
+		if sv.length > 0 && pos >= sv.offset && pos+bufLen <= sv.end {
+			switch {
+			case sv.group < 4 && bufLen == 16*core.ChunkSize:
+				return sv.verifyCompleteSubtree(16, cv, pos, flags)
+			case sv.group < 3 && bufLen == 8*core.ChunkSize:
+				return sv.verifyCompleteSubtree(8, cv, pos, flags)
+			case sv.group < 2 && bufLen == 4*core.ChunkSize:
+				return sv.verifyCompleteSubtree(4, cv, pos, flags)
+			case sv.group == 0 && bufLen == 2*core.ChunkSize:
+				return sv.verifyCompleteSubtree(2, cv, pos, flags)
+			}
+		}
+		if len(sv.data)-sv.inPos < 64 {
 			return false
 		}
-		g := sv.data[sv.inPos : sv.inPos+int(bufLen)]
-		sv.inPos += int(bufLen)
-		n := compressGroup(g, pos/core.ChunkSize)
-		n.Flags |= flags
-		if cv != core.ChainingValue(n) {
+		p := sv.data[sv.inPos : sv.inPos+64]
+		sv.inPos += 64
+		got := core.CompressCVBlock(&core.IV, p, core.FlagParent|flags)
+		if !cvEqual(&got, &cv) {
 			return false
 		}
-		if sv.length > 0 {
-			p := g
-			end := sv.offset + sv.length
-			if pos+bufLen > end {
-				p = p[:end-pos]
+		mid := leftSplit(bufLen)
+		leftEnd := pos + mid
+		leftOverlaps := sv.effStart < leftEnd
+		rightOverlaps := leftEnd < sv.effEnd
+		if leftOverlaps {
+			l := core.BytesToCV(p[:32])
+			if !rightOverlaps {
+				cv = l
+				bufLen = mid
+				flags = 0
+				continue
 			}
-			if pos < sv.offset {
-				p = p[sv.offset-pos:]
+			r := core.BytesToCV(p[32:64])
+			if !sv.verify(l, pos, mid, 0) {
+				return false
 			}
-			sv.out = append(sv.out, p...)
+			cv = r
+			pos = leftEnd
+			bufLen -= mid
+			flags = 0
+			continue
 		}
-		return true
+		cv = core.BytesToCV(p[32:64])
+		pos = leftEnd
+		bufLen -= mid
+		flags = 0
 	}
-	// Fast paths: complete 16-, 8-, 4-, or 2-chunk subtree contained entirely
-	// within [offset, offset+length).
-	if sv.length > 0 && pos >= sv.offset && pos+bufLen <= sv.offset+sv.length {
-		switch {
-		case sv.group < 4 && bufLen == 16*core.ChunkSize:
-			return sv.verifyCompleteSubtree(16, cv, pos, flags)
-		case sv.group < 3 && bufLen == 8*core.ChunkSize:
-			return sv.verifyCompleteSubtree(8, cv, pos, flags)
-		case sv.group < 2 && bufLen == 4*core.ChunkSize:
-			return sv.verifyCompleteSubtree(4, cv, pos, flags)
-		case sv.group == 0 && bufLen == 2*core.ChunkSize:
-			return sv.verifyCompleteSubtree(2, cv, pos, flags)
-		}
-	}
-	if len(sv.data)-sv.inPos < 64 {
-		return false
-	}
-	l := core.BytesToCV(sv.data[sv.inPos : sv.inPos+32])
-	r := core.BytesToCV(sv.data[sv.inPos+32 : sv.inPos+64])
-	sv.inPos += 64
-	if core.ChainingValue(core.ParentNode(l, r, &core.IV, flags)) != cv {
-		return false
-	}
-	mid := leftSplit(bufLen)
-	return sv.verify(l, pos, mid, 0) && sv.verify(r, pos+mid, bufLen-mid, 0)
 }
 
 // VerifySliceAppend verifies the Bao slice encoding in data and appends the
@@ -1730,7 +1835,7 @@ func (sv *sliceVerifier) verify(cv [8]uint32, pos, bufLen uint64, flags uint32) 
 // dst[:len(dst)], false without exposing unverified bytes.
 func VerifySliceAppend(dst, data []byte, group int, offset, length uint64, root [32]byte) ([]byte, bool) {
 	oldLen := len(dst)
-	groupSize, ok := validateGroup(group)
+	groupSize, _, ok := validateGroup(group)
 	if !ok || len(data) < 8 {
 		return dst, false
 	}
@@ -1739,6 +1844,9 @@ func VerifySliceAppend(dst, data []byte, group int, offset, length uint64, root 
 	if !ok || length > uint64(len(data)-8) {
 		return dst, false
 	}
+	if dataLen == 0 {
+		return dst, len(data) == 8 && root == emptyRoot
+	}
 	sv := sliceVerifier{
 		data:      data,
 		out:       slices.Grow(dst, int(length)),
@@ -1746,6 +1854,7 @@ func VerifySliceAppend(dst, data []byte, group int, offset, length uint64, root 
 		group:     group,
 		groupSize: groupSize,
 		offset:    offset,
+		end:       offset + length,
 		length:    length,
 		effStart:  effStart,
 		effEnd:    effEnd,
@@ -1774,15 +1883,16 @@ func VerifySlice(data []byte, group int, offset uint64, length uint64, root [32]
 // (full outboard, sparse=false) and VerifyChunkWithProof (sparse pre-order
 // parents, sparse=true).
 type chunkRangeVerifier struct {
-	chunks    []byte
-	parents   []byte
-	cPos      int
-	pPos      int
-	group     int
-	groupSize uint64
-	offset    uint64
-	end       uint64
-	sparse    bool
+	chunks     []byte
+	parents    []byte
+	cPos       int
+	pPos       int
+	group      int
+	groupShift uint
+	groupSize  uint64
+	offset     uint64
+	end        uint64
+	sparse     bool
 }
 
 func (v *chunkRangeVerifier) verifyCompleteSubtree(nChunks int, cv [8]uint32, pos uint64, flags uint32) bool {
@@ -1798,59 +1908,106 @@ func (v *chunkRangeVerifier) verifyCompleteSubtree(nChunks int, cv [8]uint32, po
 	return parseAndVerifySubtreeBuf(d, ob, v.group, nChunks, cv, pos/core.ChunkSize, flags, false, nil)
 }
 
+// verify authenticates the subtree [pos, pos+bufLen) against cv.
+// Caller guarantees [pos, pos+bufLen) overlaps [v.offset, v.end) with bufLen > 0.
 func (v *chunkRangeVerifier) verify(cv [8]uint32, pos, bufLen uint64, flags uint32) bool {
-	inSlice := pos < v.end && v.offset < pos+bufLen
-	if bufLen <= v.groupSize {
-		if !inSlice {
-			return true
+	var trailSkip uint64
+	for {
+		if bufLen <= v.groupSize {
+			if bufLen > uint64(len(v.chunks)-v.cPos) {
+				return false
+			}
+			g := v.chunks[v.cPos : v.cPos+int(bufLen)]
+			v.cPos += int(bufLen)
+			if !verifyLeafGroup(g, pos/core.ChunkSize, flags, cv) {
+				return false
+			}
+			break
 		}
-		if bufLen > uint64(len(v.chunks)-v.cPos) {
+		// Fast paths: complete 16-, 8-, 4-, or 2-chunk subtree contained within chunks.
+		if pos >= v.offset && pos+bufLen <= v.end {
+			switch {
+			case v.group < 4 && bufLen == 16*core.ChunkSize:
+				if !v.verifyCompleteSubtree(16, cv, pos, flags) {
+					return false
+				}
+				goto done
+			case v.group < 3 && bufLen == 8*core.ChunkSize:
+				if !v.verifyCompleteSubtree(8, cv, pos, flags) {
+					return false
+				}
+				goto done
+			case v.group < 2 && bufLen == 4*core.ChunkSize:
+				if !v.verifyCompleteSubtree(4, cv, pos, flags) {
+					return false
+				}
+				goto done
+			case v.group == 0 && bufLen == 2*core.ChunkSize:
+				if !v.verifyCompleteSubtree(2, cv, pos, flags) {
+					return false
+				}
+				goto done
+			}
+		}
+		if len(v.parents)-v.pPos < 64 {
 			return false
 		}
-		g := v.chunks[v.cPos : v.cPos+int(bufLen)]
-		v.cPos += int(bufLen)
-		n := compressGroup(g, pos/core.ChunkSize)
-		n.Flags |= flags
-		return cv == core.ChainingValue(n)
-	}
-	if !inSlice {
+		p := v.parents[v.pPos : v.pPos+64]
+		v.pPos += 64
+		got := core.CompressCVBlock(&core.IV, p, core.FlagParent|flags)
+		if !cvEqual(&got, &cv) {
+			return false
+		}
+		mid := leftSplit(bufLen)
+		leftEnd := pos + mid
+		leftOverlaps := v.offset < leftEnd
+		rightOverlaps := leftEnd < v.end
+		if leftOverlaps {
+			l := core.BytesToCV(p[:32])
+			if !rightOverlaps {
+				if !v.sparse {
+					subLen, _ := subtreeEncodedSize(bufLen-mid, v.groupShift, true)
+					trailSkip += subLen
+				}
+				cv = l
+				bufLen = mid
+				flags = 0
+				continue
+			}
+			r := core.BytesToCV(p[32:64])
+			if !v.verify(l, pos, mid, 0) {
+				return false
+			}
+			cv = r
+			pos = leftEnd
+			bufLen -= mid
+			flags = 0
+			continue
+		}
 		if !v.sparse {
-			subLen, ok := subtreeEncodedSize(bufLen, v.groupSize, true)
-			if !ok || subLen > uint64(len(v.parents)-v.pPos) {
+			subLen, _ := subtreeEncodedSize(mid, v.groupShift, true)
+			if subLen > uint64(len(v.parents)-v.pPos) {
 				return false
 			}
 			v.pPos += int(subLen)
 		}
-		return true
+		cv = core.BytesToCV(p[32:64])
+		pos = leftEnd
+		bufLen -= mid
+		flags = 0
 	}
-	// Fast paths: complete 16-, 8-, 4-, or 2-chunk subtree contained within chunks.
-	if pos >= v.offset && pos+bufLen <= v.end {
-		switch {
-		case v.group < 4 && bufLen == 16*core.ChunkSize:
-			return v.verifyCompleteSubtree(16, cv, pos, flags)
-		case v.group < 3 && bufLen == 8*core.ChunkSize:
-			return v.verifyCompleteSubtree(8, cv, pos, flags)
-		case v.group < 2 && bufLen == 4*core.ChunkSize:
-			return v.verifyCompleteSubtree(4, cv, pos, flags)
-		case v.group == 0 && bufLen == 2*core.ChunkSize:
-			return v.verifyCompleteSubtree(2, cv, pos, flags)
+done:
+	if trailSkip > 0 {
+		if trailSkip > uint64(len(v.parents)-v.pPos) {
+			return false
 		}
+		v.pPos += int(trailSkip)
 	}
-	if len(v.parents)-v.pPos < 64 {
-		return false
-	}
-	l := core.BytesToCV(v.parents[v.pPos : v.pPos+32])
-	r := core.BytesToCV(v.parents[v.pPos+32 : v.pPos+64])
-	v.pPos += 64
-	if core.ChainingValue(core.ParentNode(l, r, &core.IV, flags)) != cv {
-		return false
-	}
-	mid := leftSplit(bufLen)
-	return v.verify(l, pos, mid, 0) && v.verify(r, pos+mid, bufLen-mid, 0)
+	return true
 }
 
 func verifyAlignedChunks(chunks, parents []byte, dataLen uint64, group int, offset uint64, root [32]byte, sparse bool) bool {
-	groupSize, ok := validateGroup(group)
+	groupSize, groupShift, ok := validateGroup(group)
 	if !ok {
 		return false
 	}
@@ -1859,39 +2016,36 @@ func verifyAlignedChunks(chunks, parents []byte, dataLen uint64, group int, offs
 		return false
 	}
 	if dataLen == 0 {
-		if len(parents) != 0 {
-			return false
-		}
-		n := compressGroup(nil, 0)
-		n.Flags |= core.FlagRoot
-		return core.ChainingValue(n) == core.BytesToCV(root[:])
+		return len(parents) == 0 && root == emptyRoot
 	}
 	if length == 0 {
 		return false
 	}
 	end := offset + length
-	if offset%groupSize != 0 || (end%groupSize != 0 && end != dataLen) {
+	groupMask := groupSize - 1
+	if offset&groupMask != 0 || (end&groupMask != 0 && end != dataLen) {
 		return false
 	}
 	if sparse {
-		if len(parents)%64 != 0 {
+		if len(parents)&63 != 0 {
 			return false
 		}
 	} else {
-		subLen, ok := subtreeEncodedSize(dataLen, groupSize, true)
+		subLen, ok := subtreeEncodedSize(dataLen, groupShift, true)
 		if !ok || uint64(len(parents)) != subLen {
 			return false
 		}
 	}
 
 	v := chunkRangeVerifier{
-		chunks:    chunks,
-		parents:   parents,
-		group:     group,
-		groupSize: groupSize,
-		offset:    offset,
-		end:       end,
-		sparse:    sparse,
+		chunks:     chunks,
+		parents:    parents,
+		group:      group,
+		groupShift: groupShift,
+		groupSize:  groupSize,
+		offset:     offset,
+		end:        end,
+		sparse:     sparse,
 	}
 	return v.verify(core.BytesToCV(root[:]), 0, dataLen, core.FlagRoot) &&
 		v.cPos == len(chunks) &&

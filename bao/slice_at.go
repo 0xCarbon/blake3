@@ -15,6 +15,25 @@ type ByteRange struct {
 	Length uint64
 }
 
+func sliceDataRangeValidated(dataLen, groupSize uint64, groupShift uint, effStart, effEnd uint64) ByteRange {
+	if dataLen == 0 {
+		return ByteRange{}
+	}
+	groupMask := groupSize - 1
+	shift := groupShift & 63
+	start := effStart &^ groupMask
+	rem := dataLen - start
+	span := effEnd - start
+	groups := ((span - 1) >> shift) + 1
+	var alignedLen uint64
+	if groups > rem>>shift {
+		alignedLen = rem
+	} else {
+		alignedLen = groups << shift
+	}
+	return ByteRange{Offset: start, Length: alignedLen}
+}
+
 // SliceDataRange returns the aligned chunk-group byte range in the original
 // content required to authenticate the slice [offset, offset+length) of a
 // dataLen-byte object with the given chunk group.
@@ -24,25 +43,15 @@ type ByteRange struct {
 // that the slice still proves the root hash. For invalid arguments or
 // dataLen == 0, it returns a zero ByteRange.
 func SliceDataRange(dataLen uint64, group int, offset, length uint64) ByteRange {
-	groupSize, ok := validateGroup(group)
+	groupSize, groupShift, ok := validateGroup(group)
 	if !ok {
 		return ByteRange{}
 	}
 	effStart, effEnd, ok := effectiveSliceSpan(dataLen, offset, length)
-	if !ok || dataLen == 0 {
+	if !ok {
 		return ByteRange{}
 	}
-	start := (effStart / groupSize) * groupSize
-	rem := dataLen - start
-	span := effEnd - start
-	groups := (span-1)/groupSize + 1
-	var alignedLen uint64
-	if groups > rem/groupSize {
-		alignedLen = rem
-	} else {
-		alignedLen = groups * groupSize
-	}
-	return ByteRange{Offset: start, Length: alignedLen}
+	return sliceDataRangeValidated(dataLen, groupSize, groupShift, effStart, effEnd)
 }
 
 func appendCoalescedRange(dst []ByteRange, base int, off, length uint64) []ByteRange {
@@ -65,8 +74,63 @@ type planFrame struct {
 	encOff uint64
 }
 
+func planSliceRangesValidated(dst []ByteRange, stack *[56]planFrame, dataLen, groupSize uint64, groupShift uint, effStart, effEnd uint64, outboard bool) ([]ByteRange, ByteRange, bool) {
+	if _, ok := encodedSizeU64(dataLen, groupShift, outboard); !ok {
+		return dst, ByteRange{}, false
+	}
+
+	dataRange := sliceDataRangeValidated(dataLen, groupSize, groupShift, effStart, effEnd)
+	dataStart := dataRange.Offset
+	dataEnd := dataRange.Offset + dataRange.Length
+
+	base := len(dst)
+	dst = appendCoalescedRange(dst, base, 0, 8)
+	if dataLen == 0 {
+		return dst, dataRange, true
+	}
+
+	// Explicit stack for O(log N) pre-order traversal (max depth <= 54).
+	// Invariant: current frame f always overlaps [effStart, effEnd).
+	sp := 0
+	f := planFrame{pos: 0, bufLen: dataLen, encOff: 8}
+	for {
+		if f.bufLen <= groupSize {
+			if !outboard {
+				dst = appendCoalescedRange(dst, base, f.encOff, f.bufLen)
+			}
+		} else if f.pos >= dataStart && f.pos+f.bufLen <= dataEnd {
+			subLen, _ := subtreeEncodedSize(f.bufLen, groupShift, outboard)
+			dst = appendCoalescedRange(dst, base, f.encOff, subLen)
+		} else {
+			dst = appendCoalescedRange(dst, base, f.encOff, 64)
+			mid := leftSplit(f.bufLen)
+			leftEnd := f.pos + mid
+			leftOverlaps := effStart < leftEnd
+			rightOverlaps := leftEnd < effEnd
+			if leftOverlaps {
+				if rightOverlaps {
+					lLen, _ := subtreeEncodedSize(mid, groupShift, outboard)
+					stack[sp] = planFrame{pos: leftEnd, bufLen: f.bufLen - mid, encOff: f.encOff + 64 + lLen}
+					sp++
+				}
+				f = planFrame{pos: f.pos, bufLen: mid, encOff: f.encOff + 64}
+				continue
+			}
+			lLen, _ := subtreeEncodedSize(mid, groupShift, outboard)
+			f = planFrame{pos: leftEnd, bufLen: f.bufLen - mid, encOff: f.encOff + 64 + lLen}
+			continue
+		}
+		if sp == 0 {
+			break
+		}
+		sp--
+		f = stack[sp]
+	}
+	return dst, dataRange, true
+}
+
 func planSliceRangesAppend(dst []ByteRange, dataLen uint64, group int, offset, length uint64, outboard bool) ([]ByteRange, bool) {
-	groupSize, ok := validateGroup(group)
+	groupSize, groupShift, ok := validateGroup(group)
 	if !ok {
 		return dst, false
 	}
@@ -74,51 +138,9 @@ func planSliceRangesAppend(dst []ByteRange, dataLen uint64, group int, offset, l
 	if !ok {
 		return dst, false
 	}
-	if _, ok := encodedSizeU64(dataLen, groupSize, outboard); !ok {
-		return dst, false
-	}
-
-	dataRange := SliceDataRange(dataLen, group, offset, length)
-	dataStart := dataRange.Offset
-	dataEnd := dataRange.Offset + dataRange.Length
-
-	base := len(dst)
-	dst = appendCoalescedRange(dst, base, 0, 8)
-	if dataLen == 0 {
-		return dst, true
-	}
-
-	// Explicit stack for O(log N) pre-order traversal (max depth <= 54).
-	var stack [64]planFrame
-	sp := 1
-	stack[0] = planFrame{pos: 0, bufLen: dataLen, encOff: 8}
-	for sp > 0 {
-		sp--
-		f := stack[sp]
-		if !nodeOverlaps(f.pos, f.bufLen, effStart, effEnd) {
-			continue
-		}
-		if f.bufLen <= groupSize {
-			if !outboard {
-				dst = appendCoalescedRange(dst, base, f.encOff, f.bufLen)
-			}
-			continue
-		}
-		if f.pos >= dataStart && f.pos+f.bufLen <= dataEnd {
-			subLen, _ := subtreeEncodedSize(f.bufLen, groupSize, outboard)
-			dst = appendCoalescedRange(dst, base, f.encOff, subLen)
-			continue
-		}
-		dst = appendCoalescedRange(dst, base, f.encOff, 64)
-		mid := leftSplit(f.bufLen)
-		lLen, _ := subtreeEncodedSize(mid, groupSize, outboard)
-		// Push right first so left is popped first (pre-order).
-		stack[sp] = planFrame{pos: f.pos + mid, bufLen: f.bufLen - mid, encOff: f.encOff + 64 + lLen}
-		sp++
-		stack[sp] = planFrame{pos: f.pos, bufLen: mid, encOff: f.encOff + 64}
-		sp++
-	}
-	return dst, true
+	var stack [56]planFrame
+	ranges, _, ok := planSliceRangesValidated(dst, &stack, dataLen, groupSize, groupShift, effStart, effEnd, outboard)
+	return ranges, ok
 }
 
 // SliceOutboardRangesAppend appends the sorted, contiguous-coalesced byte
@@ -146,8 +168,17 @@ func SliceOutboardRanges(dataLen uint64, group int, offset, length uint64) []Byt
 
 const sliceAtBufSize = 64 * 1024
 
+type sliceAtScratch struct {
+	ob        [sliceAtBufSize]byte
+	out       [sliceAtBufSize]byte
+	data      [sliceAtBufSize]byte
+	ranges    [64]ByteRange
+	planStack [56]planFrame
+	emitStack [56]emitFrame
+}
+
 var sliceAtBufPool = sync.Pool{
-	New: func() any { return new([sliceAtBufSize]byte) },
+	New: func() any { return new(sliceAtScratch) },
 }
 
 func readAtFull(r io.ReaderAt, p []byte, off uint64) error {
@@ -342,7 +373,7 @@ func ExtractSliceAt(dst io.Writer, data, outboard io.ReaderAt, dataLen uint64, g
 	if data == nil {
 		return errNilDataReader
 	}
-	groupSize, ok := validateGroup(group)
+	groupSize, groupShift, ok := validateGroup(group)
 	if !ok {
 		return errInvalidGroup
 	}
@@ -352,25 +383,24 @@ func ExtractSliceAt(dst io.Writer, data, outboard io.ReaderAt, dataLen uint64, g
 	}
 
 	combined := outboard == nil
-	var rangeBuf [128]ByteRange
-	ranges, ok := planSliceRangesAppend(rangeBuf[:0], dataLen, group, offset, length, !combined)
+	scratch := sliceAtBufPool.Get().(*sliceAtScratch)
+	defer sliceAtBufPool.Put(scratch)
+
+	ranges, dr, ok := planSliceRangesValidated(scratch.ranges[:0], &scratch.planStack, dataLen, groupSize, groupShift, effStart, effEnd, !combined)
 	if !ok {
 		return errInvalidSlice
 	}
 
-	obPooled := sliceAtBufPool.Get().(*[sliceAtBufSize]byte)
-	defer sliceAtBufPool.Put(obPooled)
-	outPooled := sliceAtBufPool.Get().(*[sliceAtBufSize]byte)
-	defer sliceAtBufPool.Put(outPooled)
-
-	outW := sliceOutWriter{dst: dst, buf: outPooled[:]}
+	obBuf := scratch.ob[:]
+	outBuf := scratch.out[:]
+	outW := sliceOutWriter{dst: dst, buf: outBuf}
 
 	if combined {
 		rr := rangeReader{ranges: ranges}
-		if err := rr.readExact(data, obPooled[:], outPooled[:8]); err != nil {
+		if err := rr.readExact(data, obBuf, outBuf[:8]); err != nil {
 			return err
 		}
-		if binary.LittleEndian.Uint64(outPooled[:8]) != dataLen {
+		if binary.LittleEndian.Uint64(outBuf[:8]) != dataLen {
 			return errHeaderMismatch
 		}
 		outW.pos = 8
@@ -379,7 +409,7 @@ func ExtractSliceAt(dst io.Writer, data, outboard io.ReaderAt, dataLen uint64, g
 			total += rg.Length
 		}
 		if total > 8 {
-			if err := outW.copyFromRange(data, obPooled[:], &rr, total-8); err != nil {
+			if err := outW.copyFromRange(data, obBuf, &rr, total-8); err != nil {
 				return err
 			}
 		}
@@ -389,10 +419,10 @@ func ExtractSliceAt(dst io.Writer, data, outboard io.ReaderAt, dataLen uint64, g
 	// Outboard mode: interleave planned pre-order parents from outboard with
 	// aligned leaf chunk groups from data.
 	obRR := rangeReader{ranges: ranges}
-	if err := obRR.readExact(outboard, obPooled[:], outPooled[:8]); err != nil {
+	if err := obRR.readExact(outboard, obBuf, outBuf[:8]); err != nil {
 		return err
 	}
-	if binary.LittleEndian.Uint64(outPooled[:8]) != dataLen {
+	if binary.LittleEndian.Uint64(outBuf[:8]) != dataLen {
 		return errHeaderMismatch
 	}
 	outW.pos = 8
@@ -400,35 +430,51 @@ func ExtractSliceAt(dst io.Writer, data, outboard io.ReaderAt, dataLen uint64, g
 		return outW.flush()
 	}
 
-	dataPooled := sliceAtBufPool.Get().(*[sliceAtBufSize]byte)
-	defer sliceAtBufPool.Put(dataPooled)
-	dr := SliceDataRange(dataLen, group, offset, length)
+	dataBuf := scratch.data[:]
 	dataSR := spanReader{off: dr.Offset, rem: dr.Length}
 
-	// Iterative pre-order walk (max depth <= 54) keeps all state on the stack.
-	var stack [64]emitFrame
-	sp := 1
-	stack[0] = emitFrame{pos: 0, bufLen: dataLen}
-	for sp > 0 {
-		sp--
-		f := stack[sp]
-		if !nodeOverlaps(f.pos, f.bufLen, effStart, effEnd) {
-			continue
-		}
+	// Iterative pre-order walk (max depth <= 54) reuses pooled scratch storage.
+	// Invariant: current frame f always overlaps [effStart, effEnd).
+	stack := &scratch.emitStack
+	sp := 0
+	f := emitFrame{pos: 0, bufLen: dataLen}
+	for {
 		if f.bufLen <= groupSize {
-			if err := outW.copyFromSpan(data, dataPooled[:], &dataSR, f.bufLen); err != nil {
+			if err := outW.copyFromSpan(data, dataBuf, &dataSR, f.bufLen); err != nil {
 				return err
 			}
+			if sp == 0 {
+				break
+			}
+			sp--
+			f = stack[sp]
 			continue
 		}
-		if err := outW.copyFromRange(outboard, obPooled[:], &obRR, 64); err != nil {
+		if obRR.end-obRR.pos >= 64 && len(outW.buf)-outW.pos >= 64 {
+			copy(outW.buf[outW.pos:outW.pos+64], obBuf[obRR.pos:obRR.pos+64])
+			obRR.pos += 64
+			outW.pos += 64
+			if outW.pos == len(outW.buf) {
+				if err := outW.flush(); err != nil {
+					return err
+				}
+			}
+		} else if err := outW.copyFromRange(outboard, obBuf, &obRR, 64); err != nil {
 			return err
 		}
 		mid := leftSplit(f.bufLen)
-		stack[sp] = emitFrame{pos: f.pos + mid, bufLen: f.bufLen - mid}
-		sp++
-		stack[sp] = emitFrame{pos: f.pos, bufLen: mid}
-		sp++
+		leftEnd := f.pos + mid
+		leftOverlaps := effStart < leftEnd
+		rightOverlaps := leftEnd < effEnd
+		if leftOverlaps {
+			if rightOverlaps {
+				stack[sp] = emitFrame{pos: leftEnd, bufLen: f.bufLen - mid}
+				sp++
+			}
+			f = emitFrame{pos: f.pos, bufLen: mid}
+			continue
+		}
+		f = emitFrame{pos: leftEnd, bufLen: f.bufLen - mid}
 	}
 	return outW.flush()
 }

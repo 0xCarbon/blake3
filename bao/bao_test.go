@@ -1295,6 +1295,16 @@ func TestSecurityHardening(t *testing.T) {
 	if !bao.VerifyChunkWithProof(nil, nil, 0, 0, 0, emptyRoot) {
 		t.Fatal("VerifyChunkWithProof rejected valid empty file")
 	}
+	// Trailing bytes on empty file must be rejected.
+	if _, ok := bao.VerifySliceAppend(nil, append(bytes.Clone(emptyComb), 0), 0, 0, 0, emptyRoot); ok {
+		t.Fatal("VerifySliceAppend accepted trailing byte on empty file")
+	}
+	if bao.VerifyChunk(nil, append(bytes.Clone(emptyOb), 0), 0, 0, emptyRoot) {
+		t.Fatal("VerifyChunk accepted trailing byte on empty file")
+	}
+	if bao.VerifyChunkWithProof(nil, make([]byte, 64), 0, 0, 0, emptyRoot) {
+		t.Fatal("VerifyChunkWithProof accepted trailing parent on empty file")
+	}
 
 	// Non-empty file, length == 0 slices at start, middle, and EOF.
 	data := make([]byte, 8192+123)
@@ -1412,7 +1422,7 @@ func TestSecurityHardening(t *testing.T) {
 	}
 
 	// 4. Invalid group bounds (< 0 or > 53) must never panic.
-	for _, badGroup := range []int{-1, -100, 54, 64, 1000} {
+	for _, badGroup := range []int{math.MinInt, -1, -100, 54, 64, 1000} {
 		if bao.VerifyBuf(comb, nil, badGroup, root) {
 			t.Fatalf("VerifyBuf accepted bad group %d", badGroup)
 		}
