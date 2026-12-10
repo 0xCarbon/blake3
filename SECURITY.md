@@ -21,7 +21,7 @@ provide an initial evaluation within 5 business days.
 ## Threat Model
 
 `github.com/0xCarbon/blake3` provides cryptographic hashing (`blake3`),
-low-level tree primitives (`guts`), and verified streaming (`bao`). Its
+low-level tree primitives (`core`), and verified streaming (`bao`). Its
 primary untrusted-input surfaces are:
 
 - message bytes, keys, context strings, and XOF offsets passed to `blake3`;

@@ -87,8 +87,8 @@ lint:
 	GOEXPERIMENT=simd $(GOLANGCI_LINT) run --timeout 10m ./...
 	GOEXPERIMENT= $(GOLANGCI_LINT) run --timeout 10m ./...
 	@linter=$$($(GO) tool -n -modfile=tools/golangci-lint.mod golangci-lint); \
-	GOOS=linux GOARCH=arm64 GOEXPERIMENT=simd "$$linter" run --timeout 5m ./guts ./lthash; \
-	GOOS=wasip1 GOARCH=wasm GOEXPERIMENT=simd "$$linter" run --timeout 5m ./guts ./lthash
+	GOOS=linux GOARCH=arm64 GOEXPERIMENT=simd "$$linter" run --timeout 5m ./core ./lthash; \
+	GOOS=wasip1 GOARCH=wasm GOEXPERIMENT=simd "$$linter" run --timeout 5m ./core ./lthash
 
 modernize:
 	GOEXPERIMENT=simd $(GO) fix ./...
@@ -122,7 +122,7 @@ fmt-check:
 docs-check:
 	$(GO) doc -all -ex . >/dev/null
 	$(GO) doc -all -ex ./bao >/dev/null
-	$(GO) doc -all -ex ./guts >/dev/null
+	$(GO) doc -all -ex ./core >/dev/null
 	$(GO) doc -all -ex ./lthash >/dev/null
 	GOEXPERIMENT=simd $(GO) test -count=1 -run='^Example' ./...
 	GOEXPERIMENT= $(GO) test -count=1 -run='^Example' ./...

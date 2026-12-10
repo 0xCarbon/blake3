@@ -1,6 +1,6 @@
 //go:build !goexperiment.simd || (!amd64 && !arm64 && !wasm)
 
-package guts
+package core
 
 func compressNode(out *[16]uint32, cv *[8]uint32, block *[16]uint32, counter uint64, blockLen uint32, flags uint32) {
 	compressNodeGeneric(out, cv, block, counter, blockLen, flags)

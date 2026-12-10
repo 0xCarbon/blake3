@@ -138,9 +138,17 @@ Runnable examples are in [example_test.go](example_test.go) and
 
 | Package | Description |
 | --- | --- |
-| `github.com/0xCarbon/blake3` | High-level hashing (`Sum256`, `Sum256Into`, `Sum256String`, `Sum256Threads`, `Sum512`, `Sum512Threads`, `KeyedSum256`, `KeyedSum512`, `DeriveKey`, `Hasher`, `OutputReader`) |
-| `github.com/0xCarbon/blake3/bao` | BLAKE3 verified streaming (`Encode`, `EncodeBuf`, `EncodeAppend`, `Decode`, `VerifyBuf`, `ExtractSlice`, `VerifySlice`, `VerifySliceAppend`, `VerifyChunk`, `Options`) |
-| `github.com/0xCarbon/blake3/guts` | Low-level compression kernels, `Node`, `TreeStack`, and thread-capped parallel Merkle-tree helpers |
+| `github.com/0xCarbon/blake3` | High-level hashing (`Sum256`, `Sum256Into`, `Sum256String`, `Sum256Threads`, `Sum512`, `Sum512Threads`, `KeyedSum256`, `KeyedSum512`, `DeriveKey`, `KeyDeriver`, `Hasher`, `OutputReader`) |
+| `github.com/0xCarbon/blake3/bao` | BLAKE3 verified streaming (`Encode`, `EncodeBuf`, `EncodeAppend`, `Decode`, `VerifyBuf`, `ExtractSlice`, `ExtractSliceAt`, `SliceOutboardRanges`, `SliceDataRange`, `VerifySlice`, `VerifySliceAppend`, `VerifyChunk`, `VerifyChunkWithProof`, `Options`) |
+| `github.com/0xCarbon/blake3/lthash` | Homomorphic multiset hashing (`Hash16`, `Hash32`, `New16`, `New32`, `NewKeyed16`, `NewKeyed32`, `AddWeighted`, `NewItemHasher`) |
+| `github.com/0xCarbon/blake3/core` | Exported low-level compression kernels, `Node`, `TreeStack`, and thread-capped parallel Merkle-tree / XOF primitives |
+
+> **Why `core/` instead of `internal/`?** Go's `internal/` visibility rule
+> forbids external modules from importing internal packages. `core/` is
+> intentionally exported so downstream callers can compose the low-level
+> BLAKE3/Bao compression kernels, `Node`, `TreeStack`, and XOF primitives
+> directly, while purely internal runtime and concurrency plumbing
+> (`ResolveWorkers`, `ClampMaxThreads`, `PaddedCV`) lives under `internal/`.
 
 ### Standard Library Interfaces
 
@@ -223,8 +231,8 @@ SIMD and multi-core tree parallelism overtake SHA-NI decisively. Without SHA-NI
 | `bao.Decode/group=0/1MiB` | **178 µs** (5.88 GB/s, 1 alloc) | **554 µs** (1.89 GB/s, 1 alloc) |
 | `bao.VerifyChunk/16KiB` | **2.84 µs** (5.77 GB/s, 0 allocs) | **8.60 µs** (1.91 GB/s, 0 allocs) |
 | `bao.ExtractSlice/outboard/bytes` | **337 ns** (2 allocs) | **377 ns** (2 allocs) |
-| `guts.CompressBuffer` (16 KiB) | **2.07 µs** (7.91 GB/s) | **8.24 µs** (1.99 GB/s) |
-| `guts.CompressBlocks` (1 KiB XOF) | **150 ns** (6.81 GB/s) | **471 ns** (2.17 GB/s) |
+| `core.CompressBuffer` (16 KiB) | **2.07 µs** (7.91 GB/s) | **8.24 µs** (1.99 GB/s) |
+| `core.CompressBlocks` (1 KiB XOF) | **150 ns** (6.81 GB/s) | **471 ns** (2.17 GB/s) |
 
 ### WebAssembly SIMD128 (`wasip1/wasm`, `wasmtime`, single-threaded)
 
@@ -233,7 +241,7 @@ SIMD and multi-core tree parallelism overtake SHA-NI decisively. Without SHA-NI
 | `Sum256/4KiB` | **3.33 µs** (1.23 GB/s, 0 allocs) |
 | `Sum256/16KiB` | **10.7 µs** (1.52 GB/s, 0 allocs) |
 | `Sum256/1MiB` | **690 µs** (1.52 GB/s, 0 allocs) |
-| `guts.CompressBlocks` (1 KiB XOF) | **579 ns** (1.77 GB/s) |
+| `core.CompressBlocks` (1 KiB XOF) | **579 ns** (1.77 GB/s) |
 | `bao.EncodeAppend/group=0/combined/16KiB` | **11.6 µs** (1.42 GB/s) |
 | `bao.VerifyBuf/group=0/combined/16KiB` | **11.9 µs** (1.38 GB/s, 0 allocs) |
 

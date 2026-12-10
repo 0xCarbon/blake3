@@ -7,10 +7,11 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/0xCarbon/blake3/guts"
+	"github.com/0xCarbon/blake3/core"
+	"github.com/0xCarbon/blake3/internal/parallel"
 )
 
-const simdBufSize = guts.MaxSIMD * guts.ChunkSize
+const simdBufSize = core.MaxSIMD * core.ChunkSize
 
 // Hasher implements hash.Hash, hash.Cloner, encoding.BinaryMarshaler,
 // encoding.BinaryUnmarshaler, encoding.BinaryAppender, io.StringWriter, and
@@ -26,23 +27,13 @@ type Hasher struct {
 	haveLast   bool
 
 	// Inline single-chunk buffer sits adjacent to control fields for hot small writes.
-	smallBuf [guts.ChunkSize]byte
+	smallBuf [core.ChunkSize]byte
 
 	// If the input so far ends on a buffer boundary, last is the root node of
 	// its final buffer, which is not merged into the stack until more input
 	// arrives: if it is the end of the input, it is merged differently.
-	last guts.Node
-	tree guts.TreeStack
-}
-
-func clampMaxThreads(n int) int32 {
-	if n <= 0 {
-		return 0
-	}
-	if n > math.MaxInt32 {
-		return math.MaxInt32
-	}
-	return int32(n)
+	last core.Node
+	tree core.TreeStack
 }
 
 // SetMaxThreads caps the number of worker goroutines used by h for parallel
@@ -50,24 +41,24 @@ func clampMaxThreads(n int) int32 {
 // restore the default (runtime.GOMAXPROCS(0)); 1 forces strictly serial
 // execution with zero goroutine fan-out.
 func (h *Hasher) SetMaxThreads(n int) {
-	h.maxThreads = clampMaxThreads(n)
+	h.maxThreads = parallel.ClampMaxThreads(n)
 }
 
 // rootNode computes the root of the Merkle tree. It does not modify the
 // stack.
-func (h *Hasher) rootNode() guts.Node {
+func (h *Hasher) rootNode() core.Node {
 	if h.haveLast {
 		return h.tree.Finalize(h.last)
 	}
 	if h.bigBuf != nil {
-		return h.tree.Finalize(guts.CompressSlice(h.bigBuf[:h.buflen], &h.tree.Key, h.tree.Counter, h.tree.Flags))
+		return h.tree.Finalize(core.CompressSlice(h.bigBuf[:h.buflen], &h.tree.Key, h.tree.Counter, h.tree.Flags))
 	}
-	return h.tree.Finalize(guts.CompressChunk(h.smallBuf[:h.buflen], &h.tree.Key, h.tree.Counter, h.tree.Flags))
+	return h.tree.Finalize(core.CompressChunk(h.smallBuf[:h.buflen], &h.tree.Key, h.tree.Counter, h.tree.Flags))
 }
 
 // Write implements hash.Hash.
 func (h *Hasher) Write(p []byte) (int, error) {
-	const bufHeight = 4 // log2(guts.MaxSIMD)
+	const bufHeight = 4 // log2(core.MaxSIMD)
 	lenp := len(p)
 	if lenp == 0 {
 		return 0, nil
@@ -75,14 +66,14 @@ func (h *Hasher) Write(p []byte) (int, error) {
 
 	// more input has arrived, so the last buffer was not the final one
 	if h.haveLast {
-		h.tree.PushSubtree(guts.ChainingValue(h.last), bufHeight)
+		h.tree.PushSubtree(core.ChainingValue(h.last), bufHeight)
 		h.haveLast = false
 	}
 
 	// fill the partial buffer, if non-empty
 	if h.buflen > 0 {
 		if h.bigBuf == nil {
-			if h.buflen+len(p) <= guts.ChunkSize {
+			if h.buflen+len(p) <= core.ChunkSize {
 				h.buflen += copy(h.smallBuf[h.buflen:], p)
 				return lenp, nil
 			}
@@ -95,13 +86,13 @@ func (h *Hasher) Write(p []byte) (int, error) {
 		if h.buflen < simdBufSize {
 			return lenp, nil
 		}
-		node := guts.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+		node := core.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
 		h.buflen = 0
 		if len(p) == 0 {
 			h.last, h.haveLast = node, true
 			return lenp, nil
 		}
-		h.tree.PushSubtree(guts.ChainingValue(node), bufHeight)
+		h.tree.PushSubtree(core.ChainingValue(node), bufHeight)
 	}
 
 	// compress full 16 KiB SIMD buffers directly from p
@@ -112,7 +103,7 @@ func (h *Hasher) Write(p []byte) (int, error) {
 			// p ends on a buffer boundary
 			final := (*[simdBufSize]byte)(full[len(full)-simdBufSize:])
 			h.tree.PushBuffersThreads(full[:len(full)-simdBufSize], int(h.maxThreads))
-			h.last = guts.CompressBuffer(final, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+			h.last = core.CompressBuffer(final, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
 			h.haveLast = true
 			return lenp, nil
 		}
@@ -122,7 +113,7 @@ func (h *Hasher) Write(p []byte) (int, error) {
 	// buffer the remainder
 	if h.bigBuf != nil {
 		h.buflen = copy(h.bigBuf[:], p)
-	} else if len(p) <= guts.ChunkSize {
+	} else if len(p) <= core.ChunkSize {
 		h.buflen = copy(h.smallBuf[:], p)
 	} else {
 		h.bigBuf = new([simdBufSize]byte)
@@ -136,20 +127,20 @@ func (h *Hasher) Write(p []byte) (int, error) {
 // slice. Large strings (>= 128 KiB) stage through pooled buffers to engage
 // multi-core SIMD hashing when parallel execution is enabled.
 func (h *Hasher) WriteString(s string) (int, error) {
-	const bufHeight = 4 // log2(guts.MaxSIMD)
+	const bufHeight = 4 // log2(core.MaxSIMD)
 	lens := len(s)
 	if lens == 0 {
 		return 0, nil
 	}
 
 	if h.haveLast {
-		h.tree.PushSubtree(guts.ChainingValue(h.last), bufHeight)
+		h.tree.PushSubtree(core.ChainingValue(h.last), bufHeight)
 		h.haveLast = false
 	}
 
 	if h.buflen > 0 {
 		if h.bigBuf == nil {
-			if h.buflen+len(s) <= guts.ChunkSize {
+			if h.buflen+len(s) <= core.ChunkSize {
 				h.buflen += copy(h.smallBuf[h.buflen:], s)
 				return lens, nil
 			}
@@ -162,21 +153,21 @@ func (h *Hasher) WriteString(s string) (int, error) {
 		if h.buflen < simdBufSize {
 			return lens, nil
 		}
-		node := guts.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+		node := core.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
 		h.buflen = 0
 		if len(s) == 0 {
 			h.last, h.haveLast = node, true
 			return lens, nil
 		}
-		h.tree.PushSubtree(guts.ChainingValue(node), bufHeight)
+		h.tree.PushSubtree(core.ChainingValue(node), bufHeight)
 	}
 
-	if len(s) >= parallelStringMinSize && guts.ResolveWorkers(int(h.maxThreads)) > 1 {
+	if len(s) >= parallelStringMinSize && parallel.ResolveWorkers(int(h.maxThreads)) > 1 {
 		h.writeStringParallel(s)
 		return lens, nil
 	}
 
-	if h.bigBuf == nil && len(s) <= guts.ChunkSize {
+	if h.bigBuf == nil && len(s) <= core.ChunkSize {
 		h.buflen = copy(h.smallBuf[:], s)
 		return lens, nil
 	}
@@ -190,13 +181,13 @@ func (h *Hasher) WriteString(s string) (int, error) {
 		if h.buflen < simdBufSize {
 			return lens, nil
 		}
-		node := guts.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+		node := core.CompressBuffer(h.bigBuf, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
 		h.buflen = 0
 		if len(s) == 0 {
 			h.last, h.haveLast = node, true
 			return lens, nil
 		}
-		h.tree.PushSubtree(guts.ChainingValue(node), bufHeight)
+		h.tree.PushSubtree(core.ChainingValue(node), bufHeight)
 	}
 	return lens, nil
 }
@@ -211,7 +202,7 @@ func (h *Hasher) writeStringParallel(s string) {
 		if len(s) == 0 {
 			h.tree.PushBuffersThreads(stage[:chunkLen-simdBufSize], int(h.maxThreads))
 			final := (*[simdBufSize]byte)(stage[chunkLen-simdBufSize:])
-			h.last = guts.CompressBuffer(final, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
+			h.last = core.CompressBuffer(final, simdBufSize, &h.tree.Key, h.tree.Counter, h.tree.Flags)
 			h.haveLast = true
 			putStagingBuf(b256, b1M, b4M)
 			return
@@ -222,7 +213,7 @@ func (h *Hasher) writeStringParallel(s string) {
 
 	if h.bigBuf != nil {
 		h.buflen = copy(h.bigBuf[:], s)
-	} else if len(s) <= guts.ChunkSize {
+	} else if len(s) <= core.ChunkSize {
 		h.buflen = copy(h.smallBuf[:], s)
 	} else {
 		h.bigBuf = new([simdBufSize]byte)
@@ -281,7 +272,7 @@ func (h *Hasher) ReadFrom(r io.Reader) (int64, error) {
 	var b1M *[readFromMedSize]byte
 	var b4M *[readFromLargeSize]byte
 	buf := b256[:]
-	canPromote := guts.ResolveWorkers(int(h.maxThreads)) > 1
+	canPromote := parallel.ResolveWorkers(int(h.maxThreads)) > 1
 	var total int64
 	fill := 0
 	fullReads := 0
@@ -325,17 +316,17 @@ func (h *Hasher) ReadFrom(r io.Reader) (int64, error) {
 }
 
 // writeRootOutput writes len(dst) output bytes derived from finalized root.
-func writeRootOutput(dst []byte, root guts.Node, maxThreads int32) {
+func writeRootOutput(dst []byte, root core.Node, maxThreads int32) {
 	if len(dst) == 0 {
 		return
 	}
 	if len(dst) <= 32 {
-		out := guts.Sum256Node(&root)
+		out := core.Sum256Node(&root)
 		copy(dst, out[:])
 		return
 	}
 	if len(dst) <= 64 {
-		out := guts.Sum512Node(&root)
+		out := core.Sum512Node(&root)
 		copy(dst, out[:])
 		return
 	}
@@ -343,8 +334,8 @@ func writeRootOutput(dst []byte, root guts.Node, maxThreads int32) {
 }
 
 //go:noinline
-func writeRootOutputLarge(dst []byte, root guts.Node, maxThreads int32) {
-	const bufsize = guts.MaxSIMD * guts.BlockSize
+func writeRootOutputLarge(dst []byte, root core.Node, maxThreads int32) {
+	const bufsize = core.MaxSIMD * core.BlockSize
 	root.Counter = 0
 	if full := (len(dst) / bufsize) * bufsize; full > 0 {
 		compressBlocksAuto(dst[:full], &root, maxThreads)
@@ -352,9 +343,9 @@ func writeRootOutputLarge(dst []byte, root guts.Node, maxThreads int32) {
 		if len(dst) == 0 {
 			return
 		}
-		root.Counter = uint64(full / guts.BlockSize)
+		root.Counter = uint64(full / core.BlockSize)
 	}
-	guts.CompressBlocksN(dst, &root)
+	core.CompressBlocksN(dst, &root)
 }
 
 // Sum implements hash.Hash.
@@ -403,7 +394,7 @@ func (h *Hasher) XOF() *OutputReader {
 
 func newHasher(key [8]uint32, flags uint32, size int) *Hasher {
 	return &Hasher{
-		tree: guts.TreeStack{Key: key, Flags: flags},
+		tree: core.TreeStack{Key: key, Flags: flags},
 		size: size,
 	}
 }
@@ -412,26 +403,26 @@ func newHasher(key [8]uint32, flags uint32, size int) *Hasher {
 // the hash is unkeyed. Otherwise, len(key) must be 32.
 func New(size int, key []byte) *Hasher {
 	if key == nil {
-		return newHasher(guts.IV, 0, size)
+		return newHasher(core.IV, 0, size)
 	}
-	return newHasher(guts.BytesToCV(key), guts.FlagKeyedHash, size)
+	return newHasher(core.BytesToCV(key), core.FlagKeyedHash, size)
 }
 
 func sum256Into(out *[32]byte, b []byte, maxThreads int) {
-	if len(b) <= guts.BlockSize {
-		guts.Sum256BlockInto(out, b)
+	if len(b) <= core.BlockSize {
+		core.Sum256BlockInto(out, b)
 		return
 	}
-	if len(b) <= guts.ChunkSize {
-		guts.Sum256ChunkInto(out, b)
+	if len(b) <= core.ChunkSize {
+		core.Sum256ChunkInto(out, b)
 		return
 	}
 	if len(b) <= simdBufSize {
-		*out = guts.Sum256Slice(b)
+		*out = core.Sum256Slice(b)
 		return
 	}
-	n := guts.CompressRoot(b, &guts.IV, 0, maxThreads)
-	*out = guts.Sum256Node(&n)
+	n := core.CompressRoot(b, &core.IV, 0, maxThreads)
+	*out = core.Sum256Node(&n)
 }
 
 // Sum256 returns the unkeyed BLAKE3 hash of b, truncated to 256 bits.
@@ -456,19 +447,19 @@ func Sum256Threads(b []byte, maxThreads int) (out [32]byte) {
 // Sum256String returns the unkeyed 256-bit BLAKE3 hash of s without unsafe
 // conversions, with zero heap allocations for inputs under 128 KiB.
 func Sum256String(s string) (out [32]byte) {
-	if len(s) <= guts.BlockSize {
-		var buf [guts.BlockSize]byte
+	if len(s) <= core.BlockSize {
+		var buf [core.BlockSize]byte
 		copy(buf[:], s)
-		guts.Sum256BlockInto(&out, buf[:len(s)])
+		core.Sum256BlockInto(&out, buf[:len(s)])
 		return out
 	}
-	if len(s) <= guts.ChunkSize {
-		var buf [guts.ChunkSize]byte
+	if len(s) <= core.ChunkSize {
+		var buf [core.ChunkSize]byte
 		copy(buf[:], s)
-		guts.Sum256ChunkInto(&out, buf[:len(s)])
+		core.Sum256ChunkInto(&out, buf[:len(s)])
 		return out
 	}
-	if len(s) >= parallelStringMinSize && guts.ResolveWorkers(0) > 1 {
+	if len(s) >= parallelStringMinSize && parallel.ResolveWorkers(0) > 1 {
 		sum256StringParallel(&out, s)
 		return out
 	}
@@ -481,19 +472,19 @@ func sum256StringLarge(out *[32]byte, s string) {
 	var buf [simdBufSize]byte
 	if len(s) <= simdBufSize {
 		n := copy(buf[:], s)
-		*out = guts.Sum256Slice(buf[:n])
+		*out = core.Sum256Slice(buf[:n])
 		return
 	}
-	ts := guts.TreeStack{Key: guts.IV}
+	ts := core.TreeStack{Key: core.IV}
 	for len(s) > simdBufSize {
 		copy(buf[:], s[:simdBufSize])
-		cv := guts.ChainingValue(guts.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, 0))
+		cv := core.ChainingValue(core.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, 0))
 		ts.PushSubtree(cv, 4)
 		s = s[simdBufSize:]
 	}
 	n := copy(buf[:], s)
-	root := ts.Finalize(guts.CompressSlice(buf[:n], &ts.Key, ts.Counter, 0))
-	*out = guts.Sum256Node(&root)
+	root := ts.Finalize(core.CompressSlice(buf[:n], &ts.Key, ts.Counter, 0))
+	*out = core.Sum256Node(&root)
 }
 
 //go:noinline
@@ -501,12 +492,12 @@ func sum256StringParallel(out *[32]byte, s string) {
 	stage, b256, b1M, b4M := getStagingBuf(len(s))
 	if len(s) <= len(stage) {
 		n := copy(stage, s)
-		root := guts.CompressRoot(stage[:n], &guts.IV, 0, 0)
-		*out = guts.Sum256Node(&root)
+		root := core.CompressRoot(stage[:n], &core.IV, 0, 0)
+		*out = core.Sum256Node(&root)
 		putStagingBuf(b256, b1M, b4M)
 		return
 	}
-	ts := guts.TreeStack{Key: guts.IV}
+	ts := core.TreeStack{Key: core.IV}
 	for len(s) > len(stage) {
 		copy(stage, s[:len(stage)])
 		ts.PushBuffers(stage)
@@ -514,14 +505,14 @@ func sum256StringParallel(out *[32]byte, s string) {
 	}
 	n := copy(stage, s)
 	full := (n / simdBufSize) * simdBufSize
-	var root guts.Node
+	var root core.Node
 	if rem := n - full; rem > 0 {
 		ts.PushBuffers(stage[:full])
-		root = ts.Finalize(guts.CompressSlice(stage[full:n], &ts.Key, ts.Counter, 0))
+		root = ts.Finalize(core.CompressSlice(stage[full:n], &ts.Key, ts.Counter, 0))
 	} else {
 		root = ts.FinalizeTailBuffers(stage[:full])
 	}
-	*out = guts.Sum256Node(&root)
+	*out = core.Sum256Node(&root)
 	putStagingBuf(b256, b1M, b4M)
 }
 
@@ -534,28 +525,28 @@ func Sum512(b []byte) [64]byte {
 // worker goroutines to maxThreads (<= 0 uses runtime.GOMAXPROCS(0); 1 runs
 // strictly serially with zero heap allocations).
 func Sum512Threads(b []byte, maxThreads int) (out [64]byte) {
-	if len(b) <= guts.BlockSize {
-		guts.Sum512BlockInto(&out, b)
+	if len(b) <= core.BlockSize {
+		core.Sum512BlockInto(&out, b)
 		return out
 	}
-	n := guts.CompressRoot(b, &guts.IV, 0, maxThreads)
-	guts.Sum512NodeInto(&out, &n)
+	n := core.CompressRoot(b, &core.IV, 0, maxThreads)
+	core.Sum512NodeInto(&out, &n)
 	return out
 }
 
 // KeyedSum256 returns the 256-bit BLAKE3 keyed hash (MAC) of b under the
 // 32-byte key with zero heap allocations for inputs under 128 KiB.
 func KeyedSum256(key *[32]byte, b []byte) (out [32]byte) {
-	keyCV := guts.BytesToCV(key[:])
-	sum256CVInto(&out, &keyCV, b, guts.FlagKeyedHash, 0)
+	keyCV := core.BytesToCV(key[:])
+	sum256CVInto(&out, &keyCV, b, core.FlagKeyedHash, 0)
 	return out
 }
 
 // KeyedSum512 returns the 512-bit BLAKE3 keyed hash (MAC) of b under the
 // 32-byte key with zero heap allocations for inputs under 128 KiB.
 func KeyedSum512(key *[32]byte, b []byte) (out [64]byte) {
-	keyCV := guts.BytesToCV(key[:])
-	sum512CVInto(&out, &keyCV, b, guts.FlagKeyedHash, 0)
+	keyCV := core.BytesToCV(key[:])
+	sum512CVInto(&out, &keyCV, b, core.FlagKeyedHash, 0)
 	return out
 }
 
@@ -583,19 +574,19 @@ func DeriveKey(subKey []byte, ctx string, srcKey []byte) {
 // An OutputReader produces a seekable stream of 2^64 - 1 pseudorandom output
 // bytes.
 type OutputReader struct {
-	n          guts.Node
+	n          core.Node
 	off        uint64
 	bufOff     uint64 // stream offset corresponding to buf[0]
 	bufLen     int32  // valid bytes in buf[0:bufLen]
 	maxThreads int32
-	buf        [guts.MaxSIMD * guts.BlockSize]byte
+	buf        [core.MaxSIMD * core.BlockSize]byte
 }
 
 // SetMaxThreads caps the number of worker goroutines used for large parallel
 // XOF reads (>= 128 KiB). Values <= 0 restore the default
 // (runtime.GOMAXPROCS(0)); 1 forces strictly serial zero-allocation reads.
 func (or *OutputReader) SetMaxThreads(n int) {
-	or.maxThreads = clampMaxThreads(n)
+	or.maxThreads = parallel.ClampMaxThreads(n)
 }
 
 // Read implements io.Reader. Callers may assume that Read returns len(p), nil
@@ -619,11 +610,11 @@ func (or *OutputReader) Read(p []byte) (int, error) {
 		or.off += uint64(n)
 	}
 
-	const bufsize = guts.MaxSIMD * guts.BlockSize
+	const bufsize = core.MaxSIMD * core.BlockSize
 	for len(p) > 0 {
-		blockStart := (or.off / guts.BlockSize) * guts.BlockSize
+		blockStart := (or.off / core.BlockSize) * core.BlockSize
 		inBlock := int(or.off - blockStart)
-		or.n.Counter = or.off / guts.BlockSize
+		or.n.Counter = or.off / core.BlockSize
 
 		if inBlock == 0 && len(p) >= bufsize {
 			n := (len(p) / bufsize) * bufsize
@@ -634,18 +625,18 @@ func (or *OutputReader) Read(p []byte) (int, error) {
 		}
 
 		// Single-block fast path on fresh/post-seek small reads within one block.
-		if or.bufLen == 0 && inBlock+len(p) <= guts.BlockSize {
-			guts.Sum512NodeInto((*[guts.BlockSize]byte)(or.buf[:guts.BlockSize]), &or.n)
+		if or.bufLen == 0 && inBlock+len(p) <= core.BlockSize {
+			core.Sum512NodeInto((*[core.BlockSize]byte)(or.buf[:core.BlockSize]), &or.n)
 			or.bufOff = blockStart
-			or.bufLen = guts.BlockSize
-			n := copy(p, or.buf[inBlock:guts.BlockSize])
+			or.bufLen = core.BlockSize
+			n := copy(p, or.buf[inBlock:core.BlockSize])
 			p = p[n:]
 			or.off += uint64(n)
 			continue
 		}
 
 		// Fill full SIMD buffer starting at blockStart.
-		guts.CompressBlocks(&or.buf, or.n)
+		core.CompressBlocks(&or.buf, or.n)
 		or.bufOff = blockStart
 		or.bufLen = bufsize
 		n := copy(p, or.buf[inBlock:bufsize])
@@ -660,16 +651,16 @@ func (or *OutputReader) Read(p []byte) (int, error) {
 // and fans out across 16 workers on 1 MiB reads).
 const xofMinBufsPerWorker = 64
 
-func compressBlocksAuto(dst []byte, n *guts.Node, maxThreads int32) {
-	const bufsize = guts.MaxSIMD * guts.BlockSize
+func compressBlocksAuto(dst []byte, n *core.Node, maxThreads int32) {
+	const bufsize = core.MaxSIMD * core.BlockSize
 	numBufs := len(dst) / bufsize
 	if numBufs < 2*xofMinBufsPerWorker {
-		guts.CompressBlocksRun(dst, n)
+		core.CompressBlocksRun(dst, n)
 		return
 	}
-	workers := min(numBufs/xofMinBufsPerWorker, guts.ResolveWorkers(int(maxThreads)))
+	workers := min(numBufs/xofMinBufsPerWorker, parallel.ResolveWorkers(int(maxThreads)))
 	if workers <= 1 {
-		guts.CompressBlocksRun(dst, n)
+		core.CompressBlocksRun(dst, n)
 		return
 	}
 	compressBlocksParallel(dst, *n, workers)
@@ -680,7 +671,7 @@ type xofParallelWork struct {
 	_    [7]uint64 // isolate next on its own 64-byte cache line
 	wg   sync.WaitGroup
 	dst  []byte
-	node guts.Node
+	node core.Node
 }
 
 var xofWorkPool = sync.Pool{
@@ -688,12 +679,12 @@ var xofWorkPool = sync.Pool{
 }
 
 func (w *xofParallelWork) runSlab(idx int) {
-	const slabBytes = xofMinBufsPerWorker * guts.MaxSIMD * guts.BlockSize // 64 KiB
+	const slabBytes = xofMinBufsPerWorker * core.MaxSIMD * core.BlockSize // 64 KiB
 	off := idx * slabBytes
 	end := min(off+slabBytes, len(w.dst))
 	sub := w.node
-	sub.Counter += uint64(off / guts.BlockSize)
-	guts.CompressBlocksRun(w.dst[off:end], &sub)
+	sub.Counter += uint64(off / core.BlockSize)
+	core.CompressBlocksRun(w.dst[off:end], &sub)
 }
 
 func (w *xofParallelWork) staticWorker(idx int) {
@@ -707,7 +698,7 @@ func (w *xofParallelWork) worker() {
 }
 
 func (w *xofParallelWork) loop() {
-	const slabBytes = xofMinBufsPerWorker * guts.MaxSIMD * guts.BlockSize // 64 KiB
+	const slabBytes = xofMinBufsPerWorker * core.MaxSIMD * core.BlockSize // 64 KiB
 	total := len(w.dst)
 	for {
 		idx := int(w.next.Add(1) - 1)
@@ -717,13 +708,13 @@ func (w *xofParallelWork) loop() {
 		}
 		end := min(off+slabBytes, total)
 		sub := w.node
-		sub.Counter += uint64(off / guts.BlockSize)
-		guts.CompressBlocksRun(w.dst[off:end], &sub)
+		sub.Counter += uint64(off / core.BlockSize)
+		core.CompressBlocksRun(w.dst[off:end], &sub)
 	}
 }
 
-func compressBlocksParallel(p []byte, n guts.Node, workers int) {
-	const slabBytes = xofMinBufsPerWorker * guts.MaxSIMD * guts.BlockSize // 64 KiB
+func compressBlocksParallel(p []byte, n core.Node, workers int) {
+	const slabBytes = xofMinBufsPerWorker * core.MaxSIMD * core.BlockSize // 64 KiB
 	numSlabs := (len(p) + slabBytes - 1) / slabBytes
 	w := xofWorkPool.Get().(*xofParallelWork)
 	w.dst = p

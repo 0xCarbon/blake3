@@ -21,8 +21,9 @@
 //
 // For BLAKE3 verified streaming (combined and outboard Merkle trees, zero-alloc
 // append encoders/verifiers, slice extraction, and chunk verification), see
-// subpackage [github.com/0xCarbon/blake3/bao]. For low-level tree and
-// compression primitives, see [github.com/0xCarbon/blake3/guts].
+// subpackage [github.com/0xCarbon/blake3/bao]. For homomorphic multiset hashing
+// (LtHash16/LtHash32), see [github.com/0xCarbon/blake3/lthash]. For low-level
+// tree and compression primitives, see [github.com/0xCarbon/blake3/core].
 //
 // # Pure Go and SIMD
 //

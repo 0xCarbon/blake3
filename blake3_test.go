@@ -15,7 +15,7 @@ import (
 	"testing"
 
 	"github.com/0xCarbon/blake3"
-	"github.com/0xCarbon/blake3/guts"
+	"github.com/0xCarbon/blake3/core"
 )
 
 func toHex(data []byte) string { return hex.EncodeToString(data) }
@@ -117,10 +117,10 @@ func TestXOF(t *testing.T) {
 	{
 		// test multiple-buffer output
 		golden := make([]byte, 1<<20)
-		n := guts.CompressSlice(nil, &guts.IV, 0, 0)
-		n.Flags |= guts.FlagRoot
+		n := core.CompressSlice(nil, &core.IV, 0, 0)
+		n.Flags |= core.FlagRoot
 		for i := 0; i < len(golden); i += 64 {
-			block := guts.WordsToBytes(guts.CompressNode(n))
+			block := core.WordsToBytes(core.CompressNode(n))
 			copy(golden[i:], block[:])
 			n.Counter++
 		}
@@ -213,7 +213,7 @@ func TestEigentrees(t *testing.T) {
 	for i := range uint64(64) {
 		for j := range uint64(64) {
 			x := i
-			for tree := range guts.Eigentrees(i, j) {
+			for tree := range core.Eigentrees(i, j) {
 				x += 1 << tree
 			}
 			if x != i+j {
@@ -319,12 +319,12 @@ func TestWriteSizes(t *testing.T) {
 	// hash inputs around every buffer boundary, in one call and in pieces, and
 	// check that the results agree with hashing one chunk at a time
 	r := rand.New(rand.NewSource(1))
-	input := make([]byte, 100*guts.MaxSIMD*guts.ChunkSize)
+	input := make([]byte, 100*core.MaxSIMD*core.ChunkSize)
 	r.Read(input)
 	var lens []int
 	for bufs := range 10 {
 		for _, extra := range []int{-1025, -1, 0, 1, 1023, 1024, 1025, 5000} {
-			if n := bufs*guts.MaxSIMD*guts.ChunkSize + extra; n >= 0 {
+			if n := bufs*core.MaxSIMD*core.ChunkSize + extra; n >= 0 {
 				lens = append(lens, n)
 			}
 		}
@@ -334,7 +334,7 @@ func TestWriteSizes(t *testing.T) {
 		in := input[:n]
 		ref := blake3.New(64, nil)
 		for p := in; len(p) > 0; {
-			m := min(len(p), guts.ChunkSize)
+			m := min(len(p), core.ChunkSize)
 			ref.Write(p[:m])
 			p = p[m:]
 		}
@@ -350,7 +350,7 @@ func TestWriteSizes(t *testing.T) {
 		}
 		h.Reset()
 		for p := in; len(p) > 0; {
-			m := min(len(p), 1+r.Intn(3*guts.MaxSIMD*guts.ChunkSize))
+			m := min(len(p), 1+r.Intn(3*core.MaxSIMD*core.ChunkSize))
 			h.Write(p[:m])
 			p = p[m:]
 		}
@@ -362,7 +362,7 @@ func TestWriteSizes(t *testing.T) {
 		for _, bufs := range []int{1, 2, 5} {
 			h.Reset()
 			for p := in; len(p) > 0; {
-				m := min(len(p), bufs*guts.MaxSIMD*guts.ChunkSize)
+				m := min(len(p), bufs*core.MaxSIMD*core.ChunkSize)
 				h.Write(p[:m])
 				h.Write(nil)
 				h.Sum(nil)
@@ -511,21 +511,21 @@ func TestKeyedAndDeriveKeySizes(t *testing.T) {
 	}
 }
 
-func referenceRoot(data []byte, key [8]uint32, flags uint32) guts.Node {
-	ts := guts.TreeStack{Key: key, Flags: flags}
+func referenceRoot(data []byte, key [8]uint32, flags uint32) core.Node {
+	ts := core.TreeStack{Key: key, Flags: flags}
 	if len(data) == 0 {
-		return ts.Finalize(guts.CompressChunk(nil, &key, 0, flags))
+		return ts.Finalize(core.CompressChunk(nil, &key, 0, flags))
 	}
-	for len(data) > guts.ChunkSize {
-		cv := guts.ChainingValue(guts.CompressChunk(data[:guts.ChunkSize], &key, ts.Counter, flags))
+	for len(data) > core.ChunkSize {
+		cv := core.ChainingValue(core.CompressChunk(data[:core.ChunkSize], &key, ts.Counter, flags))
 		ts.PushSubtree(cv, 0)
-		data = data[guts.ChunkSize:]
+		data = data[core.ChunkSize:]
 	}
-	return ts.Finalize(guts.CompressChunk(data, &key, ts.Counter, flags))
+	return ts.Finalize(core.CompressChunk(data, &key, ts.Counter, flags))
 }
 
 func TestLargeNonPowerOf2(t *testing.T) {
-	const bufsize = guts.MaxSIMD * guts.ChunkSize
+	const bufsize = core.MaxSIMD * core.ChunkSize
 	// Include sizes crossing all PushBuffers / sumRootLarge thresholds:
 	// <= 7 buffers, 8..64 buffers, 65, 96, 100, 127, 129, 192 (lastBufs=64), 257, plus odd tails.
 	const maxSize = 257*bufsize + 777
@@ -554,9 +554,9 @@ func TestLargeNonPowerOf2(t *testing.T) {
 
 	for _, n := range sizes {
 		in := data[:n]
-		refNode := referenceRoot(in, guts.IV, 0)
-		want256 := guts.Sum256Node(&refNode)
-		want512 := guts.WordsToBytes(guts.CompressNode(refNode))
+		refNode := referenceRoot(in, core.IV, 0)
+		want256 := core.Sum256Node(&refNode)
+		want512 := core.WordsToBytes(core.CompressNode(refNode))
 
 		if got := blake3.Sum256(in); got != want256 {
 			t.Fatalf("Sum256(len=%d): mismatch", n)
@@ -580,8 +580,8 @@ func TestLargeNonPowerOf2(t *testing.T) {
 	for i := 0; i < len(fifteenMiB); i += 64 {
 		fifteenMiB[i] = byte(i >> 6)
 	}
-	ref15 := referenceRoot(fifteenMiB, guts.IV, 0)
-	if got := blake3.Sum256(fifteenMiB); got != guts.Sum256Node(&ref15) {
+	ref15 := referenceRoot(fifteenMiB, core.IV, 0)
+	if got := blake3.Sum256(fifteenMiB); got != core.Sum256Node(&ref15) {
 		t.Fatal("Sum256(15MiB): mismatch")
 	}
 }
@@ -876,7 +876,7 @@ func TestHasherBinaryMarshaling(t *testing.T) {
 		valid[:20],                               // truncated header
 		append(append([]byte(nil), valid...), 0), // trailing byte
 		valid[:len(valid)-1],                     // truncated buffer
-		mutate(valid, func(b []byte) []byte { b[4] = guts.FlagRoot; return b }),                // invalid flags
+		mutate(valid, func(b []byte) []byte { b[4] = core.FlagRoot; return b }),                // invalid flags
 		mutate(valid, func(b []byte) []byte { b[20] ^= 1; return b }),                          // non-IV key in unkeyed mode
 		mutate(valid, func(b []byte) []byte { b[12] = 1; return b }),                           // misaligned counter
 		mutate(valid, func(b []byte) []byte { b[18] = 0x40; return b }),                        // counter >= 1<<54
@@ -885,8 +885,8 @@ func TestHasherBinaryMarshaling(t *testing.T) {
 		mutate(valid, func(b []byte) []byte { b[55] = 1; return b }),                           // non-zero reserved
 		mutate(validLast, func(b []byte) []byte { b[52] = 1; return append(b, 0) }),            // haveLast && buflen > 0
 		mutate(validLast, func(b []byte) []byte { b[56+104] = 65; return b }),                  // last.BlockLen > 64
-		mutate(validLast, func(b []byte) []byte { b[56+108] |= guts.FlagRoot; return b }),      // last.Flags has FlagRoot
-		mutate(validLast, func(b []byte) []byte { b[56+108] |= guts.FlagKeyedHash; return b }), // mismatched keyed flag
+		mutate(validLast, func(b []byte) []byte { b[56+108] |= core.FlagRoot; return b }),      // last.Flags has FlagRoot
+		mutate(validLast, func(b []byte) []byte { b[56+108] |= core.FlagKeyedHash; return b }), // mismatched keyed flag
 	}
 	for i, bad := range badInputs {
 		if err := base.UnmarshalBinary(bad); err == nil {
@@ -1225,53 +1225,38 @@ func BenchmarkSum256NonPow2Sizes(b *testing.B) {
 }
 
 func TestStructLayoutAlignment(t *testing.T) {
-	stackField, ok := reflect.TypeFor[guts.TreeStack]().FieldByName("Stack")
+	stackField, ok := reflect.TypeFor[core.TreeStack]().FieldByName("Stack")
 	if !ok {
 		t.Fatal("TreeStack.Stack field not found")
 	}
 	if stackField.Offset != 64 {
 		t.Fatalf("TreeStack.Stack offset = %d, want 64", stackField.Offset)
 	}
-	if sz := reflect.TypeFor[guts.PaddedCV]().Size(); sz != 64 {
-		t.Fatalf("sizeof(guts.PaddedCV) = %d, want 64", sz)
-	}
 	if sz := reflect.TypeFor[blake3.Hasher]().Size(); sz > 3072 {
 		t.Fatalf("sizeof(blake3.Hasher) = %d, want <= 3072", sz)
 	}
-	if w := guts.ResolveWorkers(1); w != 1 {
-		t.Fatalf("ResolveWorkers(1) = %d, want 1", w)
-	}
-	if w := guts.ResolveWorkers(0); w < 1 {
-		t.Fatalf("ResolveWorkers(0) = %d, want >= 1", w)
-	}
-	if w := guts.ResolveWorkers(-5); w != guts.ResolveWorkers(0) {
-		t.Fatalf("ResolveWorkers(-5) = %d, want %d", w, guts.ResolveWorkers(0))
-	}
-	if w := guts.ResolveWorkers(1 << 20); w != guts.ResolveWorkers(0) {
-		t.Fatalf("ResolveWorkers(1<<20) = %d, want %d", w, guts.ResolveWorkers(0))
-	}
 }
 
-func refMergeEigentreeScalar(cvs [][8]uint32, key *[8]uint32, flags uint32) guts.Node {
+func refMergeEigentreeScalar(cvs [][8]uint32, key *[8]uint32, flags uint32) core.Node {
 	if len(cvs) == 2 {
-		return guts.ParentNode(cvs[0], cvs[1], key, flags)
+		return core.ParentNode(cvs[0], cvs[1], key, flags)
 	}
-	l := guts.ChainingValue(refMergeEigentreeScalar(cvs[:len(cvs)/2], key, flags))
-	r := guts.ChainingValue(refMergeEigentreeScalar(cvs[len(cvs)/2:], key, flags))
-	return guts.ParentNode(l, r, key, flags)
+	l := core.ChainingValue(refMergeEigentreeScalar(cvs[:len(cvs)/2], key, flags))
+	r := core.ChainingValue(refMergeEigentreeScalar(cvs[len(cvs)/2:], key, flags))
+	return core.ParentNode(l, r, key, flags)
 }
 
-func referenceTree(data []byte, key [8]uint32, counter uint64, flags uint32) guts.Node {
-	ts := guts.TreeStack{Key: key, Flags: flags}
+func referenceTree(data []byte, key [8]uint32, counter uint64, flags uint32) core.Node {
+	ts := core.TreeStack{Key: key, Flags: flags}
 	if len(data) == 0 {
-		return guts.CompressChunk(nil, &key, counter, flags)
+		return core.CompressChunk(nil, &key, counter, flags)
 	}
-	for len(data) > guts.ChunkSize {
-		cv := guts.ChainingValue(guts.CompressChunk(data[:guts.ChunkSize], &key, counter+ts.Counter, flags))
+	for len(data) > core.ChunkSize {
+		cv := core.ChainingValue(core.CompressChunk(data[:core.ChunkSize], &key, counter+ts.Counter, flags))
 		ts.PushSubtree(cv, 0)
-		data = data[guts.ChunkSize:]
+		data = data[core.ChunkSize:]
 	}
-	return ts.MergeFinal(guts.CompressChunk(data, &key, counter+ts.Counter, flags))
+	return ts.MergeFinal(core.CompressChunk(data, &key, counter+ts.Counter, flags))
 }
 
 func TestWave2MergeEigentreeVectorized(t *testing.T) {
@@ -1291,11 +1276,11 @@ func TestWave2MergeEigentreeVectorized(t *testing.T) {
 			k     *[8]uint32
 			flags uint32
 		}{
-			{&guts.IV, 0},
-			{&key, guts.FlagKeyedHash},
+			{&core.IV, 0},
+			{&key, core.FlagKeyedHash},
 		} {
 			work := append([][8]uint32(nil), orig...)
-			got := guts.MergeEigentree(work, tc.k, tc.flags)
+			got := core.MergeEigentree(work, tc.k, tc.flags)
 			want := refMergeEigentreeScalar(orig, tc.k, tc.flags)
 			if got != want {
 				t.Fatalf("MergeEigentree(len=%d, flags=%d) mismatch", n, tc.flags)
@@ -1305,7 +1290,7 @@ func TestWave2MergeEigentreeVectorized(t *testing.T) {
 }
 
 func TestWave2UnifiedEngineNonPow2AndCounters(t *testing.T) {
-	const bufsize = guts.MaxSIMD * guts.ChunkSize
+	const bufsize = core.MaxSIMD * core.ChunkSize
 	maxLen := 15<<20 + 7
 	data := make([]byte, maxLen)
 	for i := 0; i < len(data); i += 37 {
@@ -1330,20 +1315,20 @@ func TestWave2UnifiedEngineNonPow2AndCounters(t *testing.T) {
 
 	for _, n := range sizes {
 		in := data[:n]
-		wantTree := referenceTree(in, guts.IV, 0, 0)
+		wantTree := referenceTree(in, core.IV, 0, 0)
 		wantRoot := wantTree
-		wantRoot.Flags |= guts.FlagRoot
-		want256 := guts.Sum256Node(&wantRoot)
+		wantRoot.Flags |= core.FlagRoot
+		want256 := core.Sum256Node(&wantRoot)
 
 		for _, mt := range []int{0, 1, 2, 4} {
-			gotTree := guts.CompressTree(in, &guts.IV, 0, 0, mt)
+			gotTree := core.CompressTree(in, &core.IV, 0, 0, mt)
 			if gotTree != wantTree {
 				t.Fatalf("CompressTree(len=%d, mt=%d) mismatch", n, mt)
 			}
-			if gotTree.Flags&guts.FlagRoot != 0 {
+			if gotTree.Flags&core.FlagRoot != 0 {
 				t.Fatalf("CompressTree(len=%d, mt=%d) unexpectedly set FlagRoot", n, mt)
 			}
-			gotRoot := guts.CompressRoot(in, &guts.IV, 0, mt)
+			gotRoot := core.CompressRoot(in, &core.IV, 0, mt)
 			if gotRoot != wantRoot {
 				t.Fatalf("CompressRoot(len=%d, mt=%d) mismatch", n, mt)
 			}
@@ -1354,13 +1339,13 @@ func TestWave2UnifiedEngineNonPow2AndCounters(t *testing.T) {
 	}
 
 	// Verify CompressTree with arbitrary aligned and unaligned chunk counters.
-	key := guts.BytesToCV([]byte(testVectors.Key))
+	key := core.BytesToCV([]byte(testVectors.Key))
 	for _, ctr := range []uint64{1, 16, 48, 1024, (1 << 32) - 16} {
 		for _, n := range []int{64, 16384, 16385, 8 * bufsize, 15*bufsize + 333, 3<<19 + 7} {
 			in := data[:n]
-			want := referenceTree(in, key, ctr, guts.FlagKeyedHash)
+			want := referenceTree(in, key, ctr, core.FlagKeyedHash)
 			for _, mt := range []int{0, 1, 3} {
-				got := guts.CompressTree(in, &key, ctr, guts.FlagKeyedHash, mt)
+				got := core.CompressTree(in, &key, ctr, core.FlagKeyedHash, mt)
 				if got != want {
 					t.Fatalf("CompressTree(len=%d, ctr=%d, mt=%d) mismatch", n, ctr, mt)
 				}
@@ -1375,18 +1360,18 @@ func TestWave2UnifiedEngineNonPow2AndCounters(t *testing.T) {
 			in := data[:total]
 			want := blake3.Sum256(in)
 
-			ts := guts.TreeStack{Key: guts.IV}
+			ts := core.TreeStack{Key: core.IV}
 			ts.PushBuffersThreads(in[:prefixBufs*bufsize], 0)
 			root := ts.FinalizeTailBuffersThreads(in[prefixBufs*bufsize:], 0)
-			if got := guts.Sum256Node(&root); got != want {
+			if got := core.Sum256Node(&root); got != want {
 				t.Fatalf("FinalizeTailBuffersThreads(prefix=%d, tail=%d) mismatch", prefixBufs, tailBufs)
 			}
 
-			ts2 := guts.TreeStack{Key: guts.IV}
+			ts2 := core.TreeStack{Key: core.IV}
 			ts2.PushBuffersThreads(in[:prefixBufs*bufsize], 1)
 			ts2.PushBuffersThreads(in[prefixBufs*bufsize:total-bufsize], 0)
-			root2 := ts2.Finalize(guts.CompressSlice(in[total-bufsize:], &guts.IV, ts2.Counter, 0))
-			if got := guts.Sum256Node(&root2); got != want {
+			root2 := ts2.Finalize(core.CompressSlice(in[total-bufsize:], &core.IV, ts2.Counter, 0))
+			if got := core.Sum256Node(&root2); got != want {
 				t.Fatalf("PushBuffersThreads(prefix=%d, tail=%d) mismatch", prefixBufs, tailBufs)
 			}
 		}
@@ -1556,8 +1541,8 @@ func TestWave2ZeroAllocs(t *testing.T) {
 	if n := testing.AllocsPerRun(5, func() { out32 = blake3.Sum256Threads(bigExact, 1) }); n != 0 {
 		t.Fatalf("Sum256Threads(3MiB, 1): got %v allocs/op, want 0", n)
 	}
-	if n := testing.AllocsPerRun(5, func() { _ = guts.CompressTree(bigNonPow2, &guts.IV, 16, 0, 1) }); n != 0 {
-		t.Fatalf("guts.CompressTree(3MiB+7, 1): got %v allocs/op, want 0", n)
+	if n := testing.AllocsPerRun(5, func() { _ = core.CompressTree(bigNonPow2, &core.IV, 16, 0, 1) }); n != 0 {
+		t.Fatalf("core.CompressTree(3MiB+7, 1): got %v allocs/op, want 0", n)
 	}
 	if n := testing.AllocsPerRun(20, func() { out32 = blake3.Sum256String(str64K) }); n != 0 {
 		t.Fatalf("Sum256String(64KiB): got %v allocs/op, want 0", n)
@@ -1821,13 +1806,13 @@ func TestKeyDeriverHasherCloneAndMarshal(t *testing.T) {
 		return fn(cp)
 	}
 	badInputs := [][]byte{
-		mutate(validDeriveLast, func(b []byte) []byte { b[4] = guts.FlagDeriveKeyContext; return b }),                       // invalid header flag
-		mutate(validDeriveLast, func(b []byte) []byte { b[4] = guts.FlagKeyedHash | guts.FlagDeriveKeyMaterial; return b }), // combined mode flags
-		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] &^= guts.FlagDeriveKeyMaterial; return b }),               // missing derive flag on last
-		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] |= guts.FlagKeyedHash; return b }),                        // extra keyed flag on last
-		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] |= guts.FlagRoot; return b }),                             // FlagRoot on last
-		mutate(validUnkeyedLast, func(b []byte) []byte { b[56+108] |= guts.FlagDeriveKeyMaterial; return b }),               // derive flag on unkeyed last
-		mutate(validKeyedLast, func(b []byte) []byte { b[56+108] |= guts.FlagDeriveKeyMaterial; return b }),                 // derive flag on keyed last
+		mutate(validDeriveLast, func(b []byte) []byte { b[4] = core.FlagDeriveKeyContext; return b }),                       // invalid header flag
+		mutate(validDeriveLast, func(b []byte) []byte { b[4] = core.FlagKeyedHash | core.FlagDeriveKeyMaterial; return b }), // combined mode flags
+		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] &^= core.FlagDeriveKeyMaterial; return b }),               // missing derive flag on last
+		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] |= core.FlagKeyedHash; return b }),                        // extra keyed flag on last
+		mutate(validDeriveLast, func(b []byte) []byte { b[56+108] |= core.FlagRoot; return b }),                             // FlagRoot on last
+		mutate(validUnkeyedLast, func(b []byte) []byte { b[56+108] |= core.FlagDeriveKeyMaterial; return b }),               // derive flag on unkeyed last
+		mutate(validKeyedLast, func(b []byte) []byte { b[56+108] |= core.FlagDeriveKeyMaterial; return b }),                 // derive flag on keyed last
 	}
 	for i, bad := range badInputs {
 		if err := base.UnmarshalBinary(bad); err == nil {

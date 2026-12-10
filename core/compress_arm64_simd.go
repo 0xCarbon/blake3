@@ -1,6 +1,6 @@
 //go:build arm64 && goexperiment.simd
 
-package guts
+package core
 
 import "simd/archsimd"
 

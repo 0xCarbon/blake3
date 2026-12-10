@@ -1,6 +1,6 @@
 //go:build wasm && goexperiment.simd
 
-package guts
+package core
 
 import "simd/archsimd"
 

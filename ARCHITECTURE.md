@@ -18,15 +18,18 @@ hand-written assembly.
 | `blake3_test.go` | Official BLAKE3 vectors, streaming/chunking parity, non-power-of-2 large tree tests, `Clone`/binary marshal/`ReadFrom`/`SetMaxThreads` tests, XOF seek/read tests, zero-alloc assertions, and benchmarks |
 | `bao/bao.go` | BLAKE3 verified streaming (`Encode`, `EncodeBuf`, `EncodeAppend`, `Decode`, `VerifyBuf`, `ExtractSlice`, `VerifySlice`, `VerifySliceAppend`, `VerifyChunk`, `Options`) with fused 16-chunk SIMD subtree batching, zero-copy combined 16-chunk verification, and dynamic work-stealing parallel encode/verify |
 | `bao/bao_test.go` | Official Bao golden vectors, chunk-group vectors, seekable slice extraction tests, combined every-offset corruption tests, parallel/truncation/corruption/overflow edge cases, zero-alloc assertions, and benchmarks |
-| `guts/node.go` | Low-level BLAKE3 Merkle-tree types (`Node`, `ParentNode`, `TreeStack`, `Eigentrees`), single-buffer `CompressSlice`, and thread-capped parallel `CompressBuffers[Threads]` / `CompressEigentree[Threads]` |
-| `guts/compress.go` | Shared compression API (`Compress`, `CompressNode`, `ChainingValue`, `CompressCV`, `Sum256Block[Into]`, `Sum256Chunk[Into]`, `Sum256Slice`, `Sum256Node`, `Sum512BlockInto`, `Sum512Node[Into]`, `CompressChunk`, `CompressBuffer`, `CompressChunks`, `CompressParents`, `CompressSubtree16[Combined]`, `CompressBlocks`, `CompressBlocksRun`) |
-| `guts/compress_generic.go` | Pure-Go zero-spill scalar compression kernels used on non-SIMD builds, non-SIMD architectures, single-node ARM64 paths, and as the differential reference oracle in tests |
-| `guts/compress_nosimd.go` | Build-tagged fallback (`!goexperiment.simd \|\| (!amd64 && !arm64 && !wasm)`) forwarding to the scalar kernels |
-| `guts/compress_amd64_simd.go` | Go 1.27 `simd/archsimd` runtime dispatcher (`archsimd.X86`), AVX single-lane row kernels, AVX2 dual-pair 4-way and 15-YMM register-scheduled 8-way kernels, and fused AVX2 buffer/subtree paths |
-| `guts/compress_amd64_avx512_simd.go` | Go 1.27 `simd/archsimd` AVX-512F/VL kernels using hardware `VPRORVD` rotations: 1-lane XMM, 2-lane YMM, 4-lane ZMM, 8-way YMM, 16-way ZMM, and fused AVX-512 buffer/subtree paths |
-| `guts/compress_arm64_simd.go` | Go 1.27 `simd/archsimd` NEON kernels for `arm64`: unrolled 4-way chunks/parents/XOF blocks using pre-loaded `VUSHL` shifts and `VTBL` byte shuffles, fused buffer/subtree paths, and zero-spill scalar single-node paths |
-| `guts/compress_wasm_simd.go` | Go 1.27 `simd/archsimd` SIMD128 kernels for `wasm` (`js/wasm` and `wasip1/wasm`, 4-way chunks/parents/blocks) |
-| `guts/compress_test.go`, `guts/compress_amd64_test.go` | Differential tests pinning every SIMD tier and AVX-512 transpose table against the scalar oracle, plus low-level kernel benchmarks |
+| `core/node.go` | Exported low-level BLAKE3 Merkle-tree types (`Node`, `ParentNode`, `TreeStack`, `Eigentrees`), single-buffer `CompressSlice`, and unified parallel `CompressRoot` / `CompressTree` / `CompressBuffers[Threads]` / `CompressEigentree[Threads]` |
+| `core/compress.go` | Shared compression API (`Compress`, `CompressNode`, `ChainingValue`, `CompressCV`, `CompressCVBlock`, `Sum256Block[CV][Into]`, `Sum256Chunk[CV][Into]`, `Sum256Slice`, `Sum256Node`, `Sum512Block[CV]Into`, `Sum512Node[Into]`, `CompressChunk`, `CompressBuffer`, `CompressChunks`, `CompressParents`, `CompressSubtree16[Combined]`, `CompressBlocks`, `CompressBlocksN`, `CompressBlocksRun`) |
+| `core/compress_generic.go` | Pure-Go zero-spill scalar compression kernels used on non-SIMD builds, non-SIMD architectures, single-node ARM64 paths, and as the differential reference oracle in tests |
+| `core/compress_nosimd.go` | Build-tagged fallback (`!goexperiment.simd \|\| (!amd64 && !arm64 && !wasm)`) forwarding to the scalar kernels |
+| `core/compress_4way_simd.go` | Shared 4-way SIMD orchestration (`(arm64 \|\| wasm) && goexperiment.simd`) for chunk/parent/Bao-subtree batching |
+| `core/compress_amd64_simd.go` | Go 1.27 `simd/archsimd` runtime dispatcher (`archsimd.X86`), AVX single-lane row kernels, AVX2 dual-pair 4-way and 15-YMM register-scheduled 8-way kernels, and fused AVX2 buffer/subtree paths |
+| `core/compress_amd64_avx512_simd.go` | Go 1.27 `simd/archsimd` AVX-512F/VL kernels using hardware `VPRORVD` rotations: 1-lane XMM, 2-lane YMM, 4-lane ZMM, 16-way ZMM, and fused AVX-512 buffer/subtree paths |
+| `core/compress_arm64_simd.go` | Go 1.27 `simd/archsimd` NEON kernels for `arm64`: 4-way chunks/parents/XOF blocks using pre-loaded `VUSHL` shifts and `VTBL` byte shuffles, fused buffer/subtree paths, and zero-spill scalar single-node paths |
+| `core/compress_wasm_simd.go` | Go 1.27 `simd/archsimd` SIMD128 kernels for `wasm` (`js/wasm` and `wasip1/wasm`, 4-way chunks/parents/blocks) |
+| `core/compress_test.go`, `core/compress_amd64_test.go` | Differential tests pinning every SIMD tier and AVX-512 transpose table against the scalar oracle, plus low-level kernel benchmarks |
+| `lthash/` | Homomorphic multiset hashing (`Hash16`/`Hash32`) over BLAKE3-XOF with `simd/archsimd` vector accumulators (`lthash/*_simd.go`) and portable scalar fallback |
+| `internal/parallel/` | Strictly internal concurrency and cache-line padding helpers (`ResolveWorkers`, `ClampMaxThreads`, `PaddedCV`) shared across `core`, `blake3`, and `bao` |
 | `testdata/` | Official BLAKE3 test vectors (`vectors.json`) and Bao golden encodings (`bao-golden.bao`, `bao-golden.obao`) |
 | `tools/checkdeps/` | Standard-library-only policy auditor enforcing zero external deps, zero `unsafe`/`cgo`/assembly, and `simd/archsimd` isolation across all shipped targets |
 
@@ -46,8 +49,8 @@ The module ships under two build profiles that produce bit-identical results:
 
 ### AMD64 AVX2 and AVX-512 Codegen Invariants
 
-Several structural choices in `guts/compress_amd64_simd.go` and
-`guts/compress_amd64_avx512_simd.go` are deliberate to keep Go 1.27's SSA
+Several structural choices in `core/compress_amd64_simd.go` and
+`core/compress_amd64_avx512_simd.go` are deliberate to keep Go 1.27's SSA
 backend generating dense VEX/EVEX machine code:
 
 - **15-YMM register-scheduled unrolled AVX2 kernels.** On AVX2 (15 usable YMM
@@ -78,7 +81,7 @@ backend generating dense VEX/EVEX machine code:
   `compressBufferFull`, `compressFullBuffersRange`, `CompressSubtree16`,
   `CompressSubtree16Combined`) reuse one pooled scratch per worker across chunk
   hashing and all parent tree levels with zero intermediate copies.
-- **Pure SIMD128 WASM kernels.** `guts/compress_wasm_simd.go` performs 4×4
+- **Pure SIMD128 WASM kernels.** `core/compress_wasm_simd.go` performs 4×4
   transposes and 16-/8-bit rotates purely in SIMD128 registers via
   `Int8x16.LookupOrZero` (`i8x16.swizzle`) + `Or`, unrolls all 7 rounds inline,
   avoids staging copies on 2-/3-chunk and Bao combined lanes, and fuses 16 KiB
@@ -106,10 +109,10 @@ backend generating dense VEX/EVEX machine code:
 
 ## Parallelism and Memory Model
 
-- **O(1)-alloc arbitrary-size eigentree fan-out.** `guts.TreeStack.PushBuffers`
+- **O(1)-alloc arbitrary-size eigentree fan-out.** `core.TreeStack.PushBuffers`
   decomposes any multi-buffer input (power-of-2 or arbitrary length such as
   15 MiB or 100 MiB) into aligned power-of-2 eigentrees. Subtrees of 1 MiB and
-  above run through `guts.CompressEigentree` using pooled cache-line-padded
+  above run through `core.CompressEigentree` using pooled cache-line-padded
   slots (`eigentreeSlotsPool`): smaller parallel trees where each worker owns
   one subtree dispatch statically with zero atomic contention, while larger
   trees split into up to 128 power-of-2 subtrees claimed dynamically via an
@@ -131,7 +134,7 @@ backend generating dense VEX/EVEX machine code:
   `Hasher.SetMaxThreads`, `OutputReader.SetMaxThreads`, and `bao.Options.MaxThreads`
   (`1` forces strictly serial zero-allocation execution at any input size).
 - **Slim `Hasher` and stack-friendly `OutputReader`.** `Hasher` embeds a 54-slot
-  `guts.TreeStack` (exact ceiling for $2^{64}$ bytes, with `Key`/`Counter`/`Flags`
+  `core.TreeStack` (exact ceiling for $2^{64}$ bytes, with `Key`/`Counter`/`Flags`
   packed into the first cache line) and an inline 1 KiB `smallBuf`, keeping
   `sizeof(Hasher)` under 3 KiB (~6.3× smaller than an inline 16 KiB buffer).
   A 16 KiB `bigBuf` is allocated lazily only when unaligned streaming writes
@@ -147,8 +150,8 @@ backend generating dense VEX/EVEX machine code:
   `bao.VerifySliceAppend` (zero-closure stack `sliceVerifier`), and
   `bao.VerifyChunk` perform zero heap allocations.
 - **Zero-copy Bao combined-mode 16-chunk subtree verification.** Complete
-  16-chunk group=0 subtrees use fused `guts.CompressSubtree16` (outboard) and
-  `guts.CompressSubtree16Combined` (combined), loading all 16 leaf chunks
+  16-chunk group=0 subtrees use fused `core.CompressSubtree16` (outboard) and
+  `core.CompressSubtree16Combined` (combined), loading all 16 leaf chunks
   directly from the interleaved pre-order layout across AVX-512, AVX2, NEON,
   WASM SIMD128, and scalar backends without a 16 KiB staging copy. In
   `bao.Decode`, combined 16-chunk subtrees are read in a single `io.ReadFull`
@@ -157,18 +160,34 @@ backend generating dense VEX/EVEX machine code:
   bytes already read so unverified data is never written to `dst` and
   `io.EOF` / `io.ErrUnexpectedEOF` boundaries match serial decoding exactly.
 
-## Import Rules and Verification
+## Import Rules, Package Visibility, and Verification
 
-- `guts` imports only the Go standard library (`simd/archsimd` strictly in
-  `guts/*_simd.go`).
-- `bao` imports only the Go standard library and `github.com/0xCarbon/blake3/guts`.
-- `blake3` (root) imports only the Go standard library and
-  `github.com/0xCarbon/blake3/guts`.
-- `tools/checkdeps` enforces this policy across 18 `GOOS`/`GOARCH`/`GOEXPERIMENT`
+The low-level BLAKE3/Bao package is named `core/` rather than `internal/` by
+design: Go's `internal/` visibility rule forbids external modules from importing
+internal packages, whereas `core/` is intentionally exported so downstream
+callers can compose the raw compression kernels, `Node`, `TreeStack`, and XOF
+primitives directly. Purely internal runtime and concurrency plumbing
+(`ResolveWorkers`, `ClampMaxThreads`, `PaddedCV`) is isolated under
+`internal/parallel` so `core`'s public API stays focused on cryptographic and
+algorithmic primitives.
+
+- `internal/parallel` imports only the Go standard library (zero `unsafe`, zero
+  `cgo`, zero `simd/archsimd`).
+- `core` imports only the Go standard library (`simd/archsimd` strictly in
+  `core/*_simd.go`) and `github.com/0xCarbon/blake3/internal/parallel`.
+- `bao` imports only the Go standard library, `github.com/0xCarbon/blake3/core`,
+  and `github.com/0xCarbon/blake3/internal/parallel`.
+- `lthash` imports only the Go standard library (`simd/archsimd` strictly in
+  `lthash/*_simd.go`), `github.com/0xCarbon/blake3`, and
+  `github.com/0xCarbon/blake3/core`.
+- `blake3` (root) imports only the Go standard library,
+  `github.com/0xCarbon/blake3/core`, and
+  `github.com/0xCarbon/blake3/internal/parallel`.
+- `tools/checkdeps` enforces this policy across 20 `GOOS`/`GOARCH`/`GOEXPERIMENT`
   configurations (`make check-deps`).
 - `make check` runs `fmt-check`, `modernize-check` (`go fix -diff` in both
   profiles), `golangci-lint` v2 (pinned in `tools/golangci-lint.mod`, verified
   across `amd64` SIMD/scalar, `arm64`, and `wasm`), `go vet`, `docs-check`,
   `check-deps`, and `go test` in both profiles; `make ci` adds `-race` and
-  18-target `cross-check`; `make fuzz` runs all 5 differential and
-  untrusted-input fuzz targets (`blake3`, `bao`, and `guts`).
+  22-target `cross-check`; `make fuzz` runs all discovered differential and
+  untrusted-input fuzz targets (`blake3`, `bao`, `core`, and `lthash`).

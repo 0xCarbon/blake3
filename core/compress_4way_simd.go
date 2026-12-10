@@ -1,6 +1,6 @@
 //go:build (arm64 || wasm) && goexperiment.simd
 
-package guts
+package core
 
 import (
 	"math"

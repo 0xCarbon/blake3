@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/0xCarbon/blake3"
-	"github.com/0xCarbon/blake3/guts"
+	"github.com/0xCarbon/blake3/core"
 )
 
 func FuzzSumAndStreaming(f *testing.F) {
@@ -29,20 +29,20 @@ func FuzzSumAndStreaming(f *testing.F) {
 
 		var key [32]byte
 		var keySlice []byte
-		keyWords := guts.IV
+		keyWords := core.IV
 		var flags uint32
 		if keyed {
 			for i := range key {
 				key[i] = byte(i*7 + int(split1))
 			}
 			keySlice = key[:]
-			keyWords = guts.BytesToCV(key[:])
-			flags = guts.FlagKeyedHash
+			keyWords = core.BytesToCV(key[:])
+			flags = core.FlagKeyedHash
 		}
 
 		ref := referenceRoot(data, keyWords, flags)
-		want256 := guts.Sum256Node(&ref)
-		want512 := guts.Sum512Node(&ref)
+		want256 := core.Sum256Node(&ref)
+		want512 := core.Sum512Node(&ref)
 
 		if !keyed {
 			if got := blake3.Sum256(data); got != want256 {

@@ -1,6 +1,6 @@
 //go:build amd64 && goexperiment.simd
 
-package guts
+package core
 
 import (
 	"encoding/binary"

@@ -9,7 +9,7 @@ import (
 	"sync"
 
 	"github.com/0xCarbon/blake3"
-	"github.com/0xCarbon/blake3/guts"
+	"github.com/0xCarbon/blake3/core"
 )
 
 const (
@@ -20,7 +20,7 @@ const (
 	variant16   = 16
 	variant32   = 32
 
-	simdBufSize = guts.MaxSIMD * guts.ChunkSize
+	simdBufSize = core.MaxSIMD * core.ChunkSize
 
 	checksumCtxPrefix16 = "blake3.lthash16.v1.checksum\x00"
 	checksumCtxPrefix32 = "blake3.lthash32.v1.checksum\x00"
@@ -63,8 +63,8 @@ func newCoreContext(context string, variant uint8, checksumPrefix string) ltCore
 		itemCV:        deriveContextCVParts("", context),
 		checksumCV:    deriveContextCVParts(checksumPrefix, context),
 		itemDeriver:   blake3.NewKeyDeriver(context),
-		itemFlags:     guts.FlagDeriveKeyMaterial,
-		checksumFlags: guts.FlagDeriveKeyMaterial,
+		itemFlags:     core.FlagDeriveKeyMaterial,
+		checksumFlags: core.FlagDeriveKeyMaterial,
 		variant:       variant,
 	}
 }
@@ -73,45 +73,45 @@ func newCoreKeyed(key *[32]byte, variant uint8, domainCV *[8]uint32) ltCore {
 	if key == nil {
 		panic("lthash: nil key")
 	}
-	checksumCV := guts.CompressCVBlock(
+	checksumCV := core.CompressCVBlock(
 		domainCV,
 		key[:],
-		guts.FlagChunkStart|guts.FlagChunkEnd|guts.FlagRoot|guts.FlagDeriveKeyMaterial,
+		core.FlagChunkStart|core.FlagChunkEnd|core.FlagRoot|core.FlagDeriveKeyMaterial,
 	)
 	return ltCore{
-		itemCV:        guts.BytesToCV(key[:]),
+		itemCV:        core.BytesToCV(key[:]),
 		checksumCV:    checksumCV,
-		itemFlags:     guts.FlagKeyedHash,
-		checksumFlags: guts.FlagKeyedHash,
+		itemFlags:     core.FlagKeyedHash,
+		checksumFlags: core.FlagKeyedHash,
 		variant:       variant,
 	}
 }
 
 func (c *ltCore) initialized(expectedVariant uint8) bool {
 	return c.variant == expectedVariant &&
-		(c.itemFlags == guts.FlagDeriveKeyMaterial || c.itemFlags == guts.FlagKeyedHash)
+		(c.itemFlags == core.FlagDeriveKeyMaterial || c.itemFlags == core.FlagKeyedHash)
 }
 
 func (c *ltCore) newItemHasher(expectedVariant uint8) *blake3.Hasher {
 	if !c.initialized(expectedVariant) {
 		panic(errUninitialized)
 	}
-	if c.itemFlags == guts.FlagDeriveKeyMaterial {
+	if c.itemFlags == core.FlagDeriveKeyMaterial {
 		return c.itemDeriver.NewHasher(32)
 	}
 	var key [32]byte
-	guts.PutCV(key[:], c.itemCV)
+	core.PutCV(key[:], c.itemCV)
 	return blake3.New(32, key[:])
 }
 
 func (c *ltCore) expandItem(out *[stateSize]byte, item []byte) {
-	root := guts.CompressRoot(item, &c.itemCV, c.itemFlags, 0)
-	guts.CompressBlocksRun(out[:], &root)
+	root := core.CompressRoot(item, &c.itemCV, c.itemFlags, 0)
+	core.CompressBlocksRun(out[:], &root)
 }
 
 func (c *ltCore) expandString(out *[stateSize]byte, s string) {
 	root := compressRootString(s, &c.itemCV, c.itemFlags)
-	guts.CompressBlocksRun(out[:], &root)
+	core.CompressBlocksRun(out[:], &root)
 }
 
 func expandHash(out *[stateSize]byte, ih *blake3.Hasher) {
@@ -121,8 +121,8 @@ func expandHash(out *[stateSize]byte, ih *blake3.Hasher) {
 }
 
 func (c *ltCore) checksum() [32]byte {
-	root := guts.CompressRoot(c.state[:], &c.checksumCV, c.checksumFlags, 0)
-	return guts.Sum256Node(&root)
+	root := core.CompressRoot(c.state[:], &c.checksumCV, c.checksumFlags, 0)
+	return core.Sum256Node(&root)
 }
 
 func (c *ltCore) reset() {
@@ -170,18 +170,18 @@ func (c *ltCore) unmarshalBinary(data []byte, expectedVariant uint8) error {
 // concatenation prefix + ctx without allocating a combined string.
 func deriveContextCVParts(prefix, ctx string) [8]uint32 {
 	total := len(prefix) + len(ctx)
-	if total <= guts.BlockSize {
-		var buf [guts.BlockSize]byte
+	if total <= core.BlockSize {
+		var buf [core.BlockSize]byte
 		n := copy(buf[:], prefix)
 		copy(buf[n:], ctx)
-		return guts.CompressCVBlock(
-			&guts.IV,
+		return core.CompressCVBlock(
+			&core.IV,
 			buf[:total],
-			guts.FlagChunkStart|guts.FlagChunkEnd|guts.FlagRoot|guts.FlagDeriveKeyContext,
+			core.FlagChunkStart|core.FlagChunkEnd|core.FlagRoot|core.FlagDeriveKeyContext,
 		)
 	}
-	ts := guts.TreeStack{Key: guts.IV, Flags: guts.FlagDeriveKeyContext}
-	var chunk [guts.ChunkSize]byte
+	ts := core.TreeStack{Key: core.IV, Flags: core.FlagDeriveKeyContext}
+	var chunk [core.ChunkSize]byte
 	fill := 0
 	rem := total
 	feed := func(s string) {
@@ -190,8 +190,8 @@ func deriveContextCVParts(prefix, ctx string) [8]uint32 {
 			fill += n
 			s = s[n:]
 			rem -= n
-			if fill == guts.ChunkSize && rem > 0 {
-				cv := guts.ChainingValue(guts.CompressChunk(chunk[:], &ts.Key, ts.Counter, ts.Flags))
+			if fill == core.ChunkSize && rem > 0 {
+				cv := core.ChainingValue(core.CompressChunk(chunk[:], &ts.Key, ts.Counter, ts.Flags))
 				ts.PushSubtree(cv, 0)
 				fill = 0
 			}
@@ -199,48 +199,48 @@ func deriveContextCVParts(prefix, ctx string) [8]uint32 {
 	}
 	feed(prefix)
 	feed(ctx)
-	return guts.ChainingValue(ts.Finalize(guts.CompressChunk(chunk[:fill], &ts.Key, ts.Counter, ts.Flags)))
+	return core.ChainingValue(ts.Finalize(core.CompressChunk(chunk[:fill], &ts.Key, ts.Counter, ts.Flags)))
 }
 
-func compressRootString(s string, key *[8]uint32, flags uint32) guts.Node {
-	if len(s) <= guts.BlockSize {
-		var buf [guts.BlockSize]byte
+func compressRootString(s string, key *[8]uint32, flags uint32) core.Node {
+	if len(s) <= core.BlockSize {
+		var buf [core.BlockSize]byte
 		copy(buf[:], s)
-		return guts.Node{
+		return core.Node{
 			CV:       *key,
-			Block:    guts.PadBlock(buf[:]),
+			Block:    core.PadBlock(buf[:]),
 			BlockLen: uint32(len(s)),
-			Flags:    guts.FlagChunkStart | guts.FlagChunkEnd | guts.FlagRoot | flags,
+			Flags:    core.FlagChunkStart | core.FlagChunkEnd | core.FlagRoot | flags,
 		}
 	}
-	if len(s) <= guts.ChunkSize {
-		var buf [guts.ChunkSize]byte
+	if len(s) <= core.ChunkSize {
+		var buf [core.ChunkSize]byte
 		n := copy(buf[:], s)
-		node := guts.CompressChunk(buf[:n], key, 0, flags)
-		node.Flags |= guts.FlagRoot
+		node := core.CompressChunk(buf[:n], key, 0, flags)
+		node.Flags |= core.FlagRoot
 		return node
 	}
 	return compressRootStringLarge(s, key, flags)
 }
 
 //go:noinline
-func compressRootStringLarge(s string, key *[8]uint32, flags uint32) guts.Node {
+func compressRootStringLarge(s string, key *[8]uint32, flags uint32) core.Node {
 	var buf [simdBufSize]byte
 	if len(s) <= simdBufSize {
 		n := copy(buf[:], s)
-		node := guts.CompressSlice(buf[:n], key, 0, flags)
-		node.Flags |= guts.FlagRoot
+		node := core.CompressSlice(buf[:n], key, 0, flags)
+		node.Flags |= core.FlagRoot
 		return node
 	}
-	ts := guts.TreeStack{Key: *key, Flags: flags}
+	ts := core.TreeStack{Key: *key, Flags: flags}
 	for len(s) > simdBufSize {
 		copy(buf[:], s[:simdBufSize])
-		cv := guts.ChainingValue(guts.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, ts.Flags))
+		cv := core.ChainingValue(core.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, ts.Flags))
 		ts.PushSubtree(cv, 4)
 		s = s[simdBufSize:]
 	}
 	n := copy(buf[:], s)
-	return ts.Finalize(guts.CompressSlice(buf[:n], &ts.Key, ts.Counter, ts.Flags))
+	return ts.Finalize(core.CompressSlice(buf[:n], &ts.Key, ts.Counter, ts.Flags))
 }
 
 // Hash16 is an incremental homomorphic multiset hash (LtHash16) over 1024

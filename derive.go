@@ -2,15 +2,18 @@
 
 package blake3
 
-import "github.com/0xCarbon/blake3/guts"
+import (
+	"github.com/0xCarbon/blake3/core"
+	"github.com/0xCarbon/blake3/internal/parallel"
+)
 
 func sum256CVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32, maxThreads int) {
-	if len(b) <= guts.BlockSize {
-		guts.Sum256BlockCVInto(out, cv, b, flags)
+	if len(b) <= core.BlockSize {
+		core.Sum256BlockCVInto(out, cv, b, flags)
 		return
 	}
-	if len(b) <= guts.ChunkSize {
-		guts.Sum256ChunkCVInto(out, cv, b, flags)
+	if len(b) <= core.ChunkSize {
+		core.Sum256ChunkCVInto(out, cv, b, flags)
 		return
 	}
 	sum256CVLargeInto(out, cv, b, flags, maxThreads)
@@ -18,13 +21,13 @@ func sum256CVInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32, maxThrea
 
 //go:noinline
 func sum256CVLargeInto(out *[32]byte, cv *[8]uint32, b []byte, flags uint32, maxThreads int) {
-	n := guts.CompressRoot(b, cv, flags, maxThreads)
-	*out = guts.Sum256Node(&n)
+	n := core.CompressRoot(b, cv, flags, maxThreads)
+	*out = core.Sum256Node(&n)
 }
 
 func sum512CVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32, maxThreads int) {
-	if len(b) <= guts.BlockSize {
-		guts.Sum512BlockCVInto(out, cv, b, flags)
+	if len(b) <= core.BlockSize {
+		core.Sum512BlockCVInto(out, cv, b, flags)
 		return
 	}
 	sum512CVLargeInto(out, cv, b, flags, maxThreads)
@@ -32,8 +35,8 @@ func sum512CVInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32, maxThrea
 
 //go:noinline
 func sum512CVLargeInto(out *[64]byte, cv *[8]uint32, b []byte, flags uint32, maxThreads int) {
-	n := guts.CompressRoot(b, cv, flags, maxThreads)
-	guts.Sum512NodeInto(out, &n)
+	n := core.CompressRoot(b, cv, flags, maxThreads)
+	core.Sum512NodeInto(out, &n)
 }
 
 func sumXOFCV(dst []byte, cv *[8]uint32, b []byte, flags uint32, maxThreads int) {
@@ -65,8 +68,8 @@ func sumXOFCV(dst []byte, cv *[8]uint32, b []byte, flags uint32, maxThreads int)
 
 //go:noinline
 func sumXOFCVLarge(dst []byte, cv *[8]uint32, b []byte, flags uint32, maxThreads int) {
-	root := guts.CompressRoot(b, cv, flags, maxThreads)
-	writeRootOutputLarge(dst, root, clampMaxThreads(maxThreads))
+	root := core.CompressRoot(b, cv, flags, maxThreads)
+	writeRootOutputLarge(dst, root, parallel.ClampMaxThreads(maxThreads))
 }
 
 // sumXOFCVBlock derives len(dst) bytes from a single block (len(b) <= BlockSize)
@@ -77,27 +80,27 @@ func sumXOFCVBlock(dst []byte, cv *[8]uint32, b []byte, flags uint32) {
 		return
 	}
 	if len(dst) == 32 {
-		guts.Sum256BlockCVInto((*[32]byte)(dst), cv, b, flags)
+		core.Sum256BlockCVInto((*[32]byte)(dst), cv, b, flags)
 		return
 	}
 	if len(dst) < 32 {
 		var out [32]byte
-		guts.Sum256BlockCVInto(&out, cv, b, flags)
+		core.Sum256BlockCVInto(&out, cv, b, flags)
 		copy(dst, out[:])
 		return
 	}
 	if len(dst) == 64 {
-		guts.Sum512BlockCVInto((*[64]byte)(dst), cv, b, flags)
+		core.Sum512BlockCVInto((*[64]byte)(dst), cv, b, flags)
 		return
 	}
 	if len(dst) < 64 {
 		var out [64]byte
-		guts.Sum512BlockCVInto(&out, cv, b, flags)
+		core.Sum512BlockCVInto(&out, cv, b, flags)
 		copy(dst, out[:])
 		return
 	}
-	root := guts.CompressChunk(b, cv, 0, flags)
-	root.Flags |= guts.FlagRoot
+	root := core.CompressChunk(b, cv, 0, flags)
+	root.Flags |= core.FlagRoot
 	writeRootOutputLarge(dst, root, 0)
 }
 
@@ -108,41 +111,41 @@ func sumXOFCVChunk(dst []byte, cv *[8]uint32, b []byte, flags uint32) {
 		return
 	}
 	if len(dst) == 32 {
-		guts.Sum256ChunkCVInto((*[32]byte)(dst), cv, b, flags)
+		core.Sum256ChunkCVInto((*[32]byte)(dst), cv, b, flags)
 		return
 	}
 	if len(dst) < 32 {
 		var out [32]byte
-		guts.Sum256ChunkCVInto(&out, cv, b, flags)
+		core.Sum256ChunkCVInto(&out, cv, b, flags)
 		copy(dst, out[:])
 		return
 	}
-	root := guts.CompressChunk(b, cv, 0, flags)
-	root.Flags |= guts.FlagRoot
+	root := core.CompressChunk(b, cv, 0, flags)
+	root.Flags |= core.FlagRoot
 	writeRootOutput(dst, root, 0)
 }
 
 func deriveContextCV(ctx string) [8]uint32 {
-	if len(ctx) <= guts.BlockSize {
-		var buf [guts.BlockSize]byte
+	if len(ctx) <= core.BlockSize {
+		var buf [core.BlockSize]byte
 		copy(buf[:], ctx)
-		return guts.CompressCVBlock(&guts.IV, buf[:len(ctx)], guts.FlagChunkStart|guts.FlagChunkEnd|guts.FlagRoot|guts.FlagDeriveKeyContext)
+		return core.CompressCVBlock(&core.IV, buf[:len(ctx)], core.FlagChunkStart|core.FlagChunkEnd|core.FlagRoot|core.FlagDeriveKeyContext)
 	}
 	return deriveContextCVLarge(ctx)
 }
 
 //go:noinline
 func deriveContextCVLarge(ctx string) [8]uint32 {
-	ts := guts.TreeStack{Key: guts.IV, Flags: guts.FlagDeriveKeyContext}
-	var chunk [guts.ChunkSize]byte
-	for len(ctx) > guts.ChunkSize {
-		copy(chunk[:], ctx[:guts.ChunkSize])
-		cv := guts.ChainingValue(guts.CompressChunk(chunk[:], &ts.Key, ts.Counter, ts.Flags))
+	ts := core.TreeStack{Key: core.IV, Flags: core.FlagDeriveKeyContext}
+	var chunk [core.ChunkSize]byte
+	for len(ctx) > core.ChunkSize {
+		copy(chunk[:], ctx[:core.ChunkSize])
+		cv := core.ChainingValue(core.CompressChunk(chunk[:], &ts.Key, ts.Counter, ts.Flags))
 		ts.PushSubtree(cv, 0)
-		ctx = ctx[guts.ChunkSize:]
+		ctx = ctx[core.ChunkSize:]
 	}
 	n := copy(chunk[:], ctx)
-	return guts.ChainingValue(ts.Finalize(guts.CompressChunk(chunk[:n], &ts.Key, ts.Counter, ts.Flags)))
+	return core.ChainingValue(ts.Finalize(core.CompressChunk(chunk[:n], &ts.Key, ts.Counter, ts.Flags)))
 }
 
 // KeyDeriver derives subkeys for a fixed BLAKE3 key-derivation context string
@@ -165,14 +168,14 @@ func NewKeyDeriver(ctx string) KeyDeriver {
 // producing output identical to [DeriveKey](dst, ctx, keyMaterial).
 // It performs zero heap allocations for inputs under 128 KiB.
 func (d KeyDeriver) Derive(dst, keyMaterial []byte) {
-	sumXOFCV(dst, &d.cv, keyMaterial, guts.FlagDeriveKeyMaterial, 0)
+	sumXOFCV(dst, &d.cv, keyMaterial, core.FlagDeriveKeyMaterial, 0)
 }
 
 // Derive32 derives a 32-byte subkey from keyMaterial under d's context,
 // producing output identical to [DeriveKey](out[:], ctx, keyMaterial).
 // It performs zero heap allocations for inputs under 128 KiB.
 func (d KeyDeriver) Derive32(keyMaterial []byte) (out [32]byte) {
-	sum256CVInto(&out, &d.cv, keyMaterial, guts.FlagDeriveKeyMaterial, 0)
+	sum256CVInto(&out, &d.cv, keyMaterial, core.FlagDeriveKeyMaterial, 0)
 	return out
 }
 
@@ -188,28 +191,28 @@ func (d KeyDeriver) DeriveParts(dst []byte, parts ...[]byte) {
 		return
 	}
 	if len(parts) == 0 {
-		sumXOFCVBlock(dst, &d.cv, nil, guts.FlagDeriveKeyMaterial)
+		sumXOFCVBlock(dst, &d.cv, nil, core.FlagDeriveKeyMaterial)
 		return
 	}
-	if len(parts) == 1 && len(parts[0]) <= guts.BlockSize {
-		sumXOFCVBlock(dst, &d.cv, parts[0], guts.FlagDeriveKeyMaterial)
+	if len(parts) == 1 && len(parts[0]) <= core.BlockSize {
+		sumXOFCVBlock(dst, &d.cv, parts[0], core.FlagDeriveKeyMaterial)
 		return
 	}
 	total := 0
 	for _, p := range parts {
-		if len(p) > guts.ChunkSize-total {
+		if len(p) > core.ChunkSize-total {
 			d.derivePartsLarge(dst, parts)
 			return
 		}
 		total += len(p)
 	}
-	if total <= guts.BlockSize {
-		var buf [guts.BlockSize]byte
+	if total <= core.BlockSize {
+		var buf [core.BlockSize]byte
 		off := 0
 		for _, p := range parts {
 			off += copy(buf[off:], p)
 		}
-		sumXOFCVBlock(dst, &d.cv, buf[:off], guts.FlagDeriveKeyMaterial)
+		sumXOFCVBlock(dst, &d.cv, buf[:off], core.FlagDeriveKeyMaterial)
 		return
 	}
 	d.derivePartsChunk(dst, parts)
@@ -217,29 +220,29 @@ func (d KeyDeriver) DeriveParts(dst []byte, parts ...[]byte) {
 
 //go:noinline
 func (d KeyDeriver) derivePartsChunk(dst []byte, parts [][]byte) {
-	var buf [guts.ChunkSize]byte
+	var buf [core.ChunkSize]byte
 	off := 0
 	for _, p := range parts {
 		off += copy(buf[off:], p)
 	}
-	sumXOFCVChunk(dst, &d.cv, buf[:off], guts.FlagDeriveKeyMaterial)
+	sumXOFCVChunk(dst, &d.cv, buf[:off], core.FlagDeriveKeyMaterial)
 }
 
 //go:noinline
 func (d KeyDeriver) derivePartsLarge(dst []byte, parts [][]byte) {
-	const bufHeight = 4 // log2(guts.MaxSIMD)
-	ts := guts.TreeStack{Key: d.cv, Flags: guts.FlagDeriveKeyMaterial}
+	const bufHeight = 4 // log2(core.MaxSIMD)
+	ts := core.TreeStack{Key: d.cv, Flags: core.FlagDeriveKeyMaterial}
 	var buf [simdBufSize]byte
 	buflen := 0
 	haveLast := false
-	var last guts.Node
+	var last core.Node
 
 	for _, p := range parts {
 		if len(p) == 0 {
 			continue
 		}
 		if haveLast {
-			ts.PushSubtree(guts.ChainingValue(last), bufHeight)
+			ts.PushSubtree(core.ChainingValue(last), bufHeight)
 			haveLast = false
 		}
 		if buflen > 0 {
@@ -249,22 +252,22 @@ func (d KeyDeriver) derivePartsLarge(dst []byte, parts [][]byte) {
 			if buflen < simdBufSize {
 				continue
 			}
-			node := guts.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, ts.Flags)
+			node := core.CompressBuffer(&buf, simdBufSize, &ts.Key, ts.Counter, ts.Flags)
 			buflen = 0
 			if len(p) == 0 {
 				last, haveLast = node, true
 				continue
 			}
-			ts.PushSubtree(guts.ChainingValue(node), bufHeight)
+			ts.PushSubtree(core.ChainingValue(node), bufHeight)
 		}
 		for len(p) >= simdBufSize {
 			if len(p) == simdBufSize {
-				last = guts.CompressBuffer((*[simdBufSize]byte)(p), simdBufSize, &ts.Key, ts.Counter, ts.Flags)
+				last = core.CompressBuffer((*[simdBufSize]byte)(p), simdBufSize, &ts.Key, ts.Counter, ts.Flags)
 				haveLast = true
 				p = nil
 				break
 			}
-			cv := guts.ChainingValue(guts.CompressBuffer((*[simdBufSize]byte)(p), simdBufSize, &ts.Key, ts.Counter, ts.Flags))
+			cv := core.ChainingValue(core.CompressBuffer((*[simdBufSize]byte)(p), simdBufSize, &ts.Key, ts.Counter, ts.Flags))
 			ts.PushSubtree(cv, bufHeight)
 			p = p[simdBufSize:]
 		}
@@ -273,11 +276,11 @@ func (d KeyDeriver) derivePartsLarge(dst []byte, parts [][]byte) {
 		}
 	}
 
-	var root guts.Node
+	var root core.Node
 	if haveLast {
 		root = ts.Finalize(last)
 	} else {
-		root = ts.Finalize(guts.CompressSlice(buf[:buflen], &ts.Key, ts.Counter, ts.Flags))
+		root = ts.Finalize(core.CompressSlice(buf[:buflen], &ts.Key, ts.Counter, ts.Flags))
 	}
 	writeRootOutput(dst, root, 0)
 }
@@ -287,5 +290,5 @@ func (d KeyDeriver) derivePartsLarge(dst []byte, parts [][]byte) {
 // The returned Hasher supports [Hasher.Clone], [Hasher.MarshalBinary],
 // [Hasher.AppendBinary], [Hasher.UnmarshalBinary], and [Hasher.XOF].
 func (d KeyDeriver) NewHasher(size int) *Hasher {
-	return newHasher(d.cv, guts.FlagDeriveKeyMaterial, size)
+	return newHasher(d.cv, core.FlagDeriveKeyMaterial, size)
 }

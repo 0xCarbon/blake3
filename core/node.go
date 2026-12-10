@@ -1,23 +1,28 @@
-// Package guts provides low-level compression and Merkle-tree primitives for
-// the BLAKE3 cryptographic hash function.
+// Package core provides low-level compression, XOF, and Merkle-tree primitives
+// for the BLAKE3 cryptographic hash function and Bao verified streaming.
 //
-// Most callers should use [github.com/0xCarbon/blake3] or
-// [github.com/0xCarbon/blake3/bao] instead. Package guts exposes the raw
-// compression kernels, [Node] representation, and parallel buffer/tree helpers
-// used by those packages.
+// Most callers should use [github.com/0xCarbon/blake3],
+// [github.com/0xCarbon/blake3/bao], or [github.com/0xCarbon/blake3/lthash]
+// instead. Package core is intentionally exported (rather than placed under
+// internal/) because Go's internal visibility rule forbids external modules
+// from importing internal packages; exporting core lets external callers
+// compose the raw BLAKE3/Bao compression kernels, [Node], [TreeStack], and XOF
+// primitives directly, while purely internal runtime and concurrency plumbing
+// lives under internal/.
 //
 // When compiled with GOEXPERIMENT=simd on amd64, arm64, or wasm, kernels use
 // Go 1.27's standard simd/archsimd package with runtime feature dispatch where
 // applicable (AVX-512, AVX2, AVX on amd64). Otherwise portable pure-Go scalar
 // kernels are used.
-package guts
+package core
 
 import (
 	"iter"
 	"math/bits"
-	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/0xCarbon/blake3/internal/parallel"
 )
 
 // Various constants.
@@ -157,23 +162,6 @@ func (s *TreeStack) FinalizeCV(cv [8]uint32) Node {
 	return n
 }
 
-// PaddedCV wraps an 8-word chaining value padded to a 64-byte cache line
-// to prevent false sharing between parallel worker goroutines.
-type PaddedCV struct {
-	CV [8]uint32
-	_  [8]uint32
-}
-
-// ResolveWorkers returns the effective concurrency limit for maxThreads
-// (<= 0 defaults to runtime.GOMAXPROCS(0); values above GOMAXPROCS are clamped).
-func ResolveWorkers(maxThreads int) int {
-	procs := runtime.GOMAXPROCS(0)
-	if maxThreads <= 0 || maxThreads > procs {
-		return procs
-	}
-	return maxThreads
-}
-
 // minBufsPerWorker is the fewest 16 KiB buffers worth assigning to a parallel
 // worker (64 KiB = 4 buffers per worker matches physical core counts on 1 MiB
 // inputs and avoids goroutine overhead on <= 64 KiB inputs).
@@ -200,7 +188,7 @@ type taskRange struct {
 }
 
 type parallelWork struct {
-	slots     [maxEigentreeSubtrees]PaddedCV
+	slots     [maxEigentreeSubtrees]parallel.PaddedCV
 	tasks     [maxEigentreeSubtrees]eigentreeTask
 	ranges    [maxEigentreeSubtrees]taskRange
 	next      atomic.Uint64
@@ -452,7 +440,7 @@ func (s *TreeStack) pushOrFinalizeBuffers(p []byte, numBufs int, chunkCounter ui
 		s.PushEigentrees(cvs[:numBufs-1])
 		return s.mergeFinalCV(cvs[numBufs-1])
 	}
-	procs := ResolveWorkers(maxThreads)
+	procs := parallel.ResolveWorkers(maxThreads)
 	if procs <= 1 {
 		return s.pushOrFinalizeBuffersSerial(p, numBufs, chunkCounter, finalize)
 	}
@@ -585,7 +573,7 @@ func CompressBuffers(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64
 func CompressBuffersThreads(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64, flags uint32, maxThreads int) {
 	numBufs := len(cvs)
 	keyVal := *key
-	workers := min(numBufs/minBufsPerWorker, ResolveWorkers(maxThreads))
+	workers := min(numBufs/minBufsPerWorker, parallel.ResolveWorkers(maxThreads))
 	if workers <= 1 {
 		compressFullBuffersRange(cvs, buf, &keyVal, counter, flags)
 		return
@@ -637,7 +625,7 @@ func compressEigentreeSerial(buf []byte, numBufs int, key *[8]uint32, counter ui
 		}
 		ts.PushSubtree(ChainingValue(node), 0)
 	}
-	panic("blake3/guts: unreachable")
+	panic("blake3/core: unreachable")
 }
 
 // CompressEigentree compresses an aligned power-of-2 slice of full buffers

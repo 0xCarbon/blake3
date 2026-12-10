@@ -1,20 +1,20 @@
 # BLAKE3 & Bao — Holistic Optimization, DRY, Memory Layout & API Roadmap
 
-This roadmap organizes the post-deep-review improvements across `github.com/0xCarbon/blake3` (`blake3`, `bao`, and `guts`) into five ordered waves. Every wave preserves the repository's non-negotiable invariants:
+This roadmap organizes the post-deep-review improvements across `github.com/0xCarbon/blake3` (`blake3`, `bao`, and `core`) into five ordered waves. Every wave preserves the repository's non-negotiable invariants:
 
 - **100% Pure Go & Zero External Dependencies**: Go `>= 1.27.1`, `CGO_ENABLED=0`, stdlib-only (`go.mod` has zero third-party deps), zero `unsafe`, zero `cgo`, zero `.s`/`.S`/`.c`/`.h` assembly or C files.
 - **Bit-Identical Profiles**: `GOEXPERIMENT=simd` (`simd/archsimd` on amd64 AVX-512/AVX2/AVX, arm64 NEON, wasm SIMD128) and `GOEXPERIMENT=` (portable scalar) produce bit-identical results on all targets.
-- **Zero Performance Regressions**: Every DRY refactor in `guts/` is verified with `go build -gcflags=-m` (inlining) and `go tool objdump` (no unexpected `CALL`, `MOVUPS`, or register spills), plus microbenchmarks before moving on.
+- **Zero Performance Regressions**: Every DRY refactor in `core/` is verified with `go build -gcflags=-m` (inlining) and `go tool objdump` (no unexpected `CALL`, `MOVUPS`, or register spills), plus microbenchmarks before moving on.
 - **Semantic Naming & Clean Surface**: Human-readable identifiers, zero dead or legacy code, dual Apache-2.0 / MIT licensing.
 
 ---
 
-## Wave 1 — Kernel Regressions, WASM SIMD128 Overhaul & `guts/` DRY Refactor
+## Wave 1 — Kernel Regressions, WASM SIMD128 Overhaul & `core/` DRY Refactor
 
-Focus: eliminate the remaining SIMD kernel regressions, bring WASM SIMD128 up to true SIMD parity, investigate the AVX-512 single-chunk `256 B` spill gap vs SHA-NI, and deduplicate hot-path boilerplate in `guts/` without hurting generated assembly.
+Focus: eliminate the remaining SIMD kernel regressions, bring WASM SIMD128 up to true SIMD parity, investigate the AVX-512 single-chunk `256 B` spill gap vs SHA-NI, and deduplicate hot-path boilerplate in `core/` without hurting generated assembly.
 
 - [x] **1.1 Fix AVX-512 XOF regression (`CompressBlocks` / `CompressBlocksRun`)**
-  - *Files*: `guts/compress_amd64_avx512_simd.go`, `guts/compress_amd64_simd.go`
+  - *Files*: `core/compress_amd64_avx512_simd.go`, `core/compress_amd64_simd.go`
   - *Problem*: `CompressBlocks` on AVX-512 measured `237.1 ns` (`4.32 GB/s`) vs `192.9 ns` (`5.31 GB/s`) on AVX2 (`-23%`). `transpose16AVX512` passes and returns `[16]archsimd.Uint32x16` (`1,024 B` by value each way) with three intermediate 1 KiB arrays, and single-batch `CompressBlocks` pays `avx512ScratchPool` Get/Put + 24 ZMM stores (`sc.mv` + `sc.cv`, 1.5 KiB) when every lane hashes the exact same 64-byte `block` and 32-byte `cv`.
   - *Change*:
     - Replace by-value `transpose16AVX512` with direct register-to-memory `storeTransposed16x16AVX512` storing directly to `out[:1024]`.
@@ -22,7 +22,7 @@ Focus: eliminate the remaining SIMD kernel regressions, bring WASM SIMD128 up to
   - *Target*: AVX-512 `CompressBlocks` faster than AVX2 (`~7–9 GB/s` single-core XOF).
 
 - [x] **1.2 Overhaul WASM SIMD128 kernels**
-  - *Files*: `guts/compress_wasm_simd.go`
+  - *Files*: `core/compress_wasm_simd.go`
   - *Problem*: `transpose4Wasm` spills all 4 `Uint32x4` vectors to stack arrays and performs scalar word gathers; `rounds4Wasm` is a 16-vector loop; `n == 2, 3` stages a 4 KiB stack copy; `compressSubtree16`, `compressBufferFull`, `sum256Slice`, and `compressFullBuffersRange` fall back to generic multi-pass wrappers.
   - *Change*:
     - Replace stack-spill `transpose4Wasm` with pure WASM SIMD128 `Int8x16.LookupOrZero` (`i8x16.swizzle`) + `Or` two-stage 4×4 transpose.
@@ -32,16 +32,16 @@ Focus: eliminate the remaining SIMD kernel regressions, bring WASM SIMD128 up to
   - *Verification*: Both `wasip1/wasm` (`wasmtime`) and `js/wasm` (`node`) pass with `GOEXPERIMENT=simd` and `GOEXPERIMENT=`.
 
 - [x] **1.3 Investigate & optimize AVX-512 single-chunk `256 B` (`sum256ChunkIntoAVX512`)**
-  - *Files*: `guts/compress_amd64_avx512_simd.go`, `guts/compress_amd64_simd.go`
+  - *Files*: `core/compress_amd64_avx512_simd.go`, `core/compress_amd64_simd.go`
   - *Problem*: `Sum256/256B` measured `162 ns` on AVX-512 vs `151 ns` on SHA-NI (`-7%`) due to Go's scheduler hoisting future `permuteMsgRowAVX` rounds ahead of Round 0, exceeding `VSHUFPS`'s 15-register window (`XMM0..XMM14`) and emitting 8 legacy `MOVUPS` spills per block.
   - *Result*: Tested a 512-bit `VPERMD` loop (`0 MOVUPS` spills in `objdump`), then verified on dedicated Zen 4 silicon (`Ryzen 9 7950X`): double-pumped 512-bit `VPERMD` + lane extracts + loop serialization regressed single-lane latency by `+20–26%` (`36 → 47 ns` at 64 B). Reverted single-lane AVX-512 back to unrolled 128-bit `initMsgRowAVX`/`permuteMsgRowAVX` + `VPRORVD`, restoring `37.8 ns` (64 B, `2.10×` SHA-NI) and `664 ns` (1 KiB).
 
-- [x] **1.4 DRY refactor across `guts/` kernels (zero codegen regression)**
-  - *Files*: `guts/compress.go`, `guts/node.go`, `guts/compress_generic.go`, `guts/compress_amd64_simd.go`, `guts/compress_amd64_avx512_simd.go`, `guts/compress_arm64_simd.go`
+- [x] **1.4 DRY refactor across `core/` kernels (zero codegen regression)**
+  - *Files*: `core/compress.go`, `core/node.go`, `core/compress_generic.go`, `core/compress_amd64_simd.go`, `core/compress_amd64_avx512_simd.go`, `core/compress_arm64_simd.go`
   - *Changes*:
     - Unify `CompressBuffer` onto `CompressSlice` (add `len(buf) == MaxSIMD*ChunkSize` fast path in `CompressSlice` so `Sum512(16KiB)` and `DeriveKey(16KiB)` also hit `compressBufferFull`).
     - Deduplicate `PadBlock` full-block path via `bytesToWords((*[BlockSize]byte)(b))`.
-    - Extract `putDigest32` in `guts/compress_generic.go` shared by `sum256BlockIntoGeneric`, `sum256ChunkIntoGeneric`, `sum256ParentGeneric`, and `sum256NodeGeneric`.
+    - Extract `putDigest32` in `core/compress_generic.go` shared by `sum256BlockIntoGeneric`, `sum256ChunkIntoGeneric`, `sum256ParentGeneric`, and `sum256NodeGeneric`.
     - Share 8-way message transpose & parent load helpers (`loadTransposed8BlockAVX2`, `loadTransposed8ParentsAVX2`) between `compress_amd64_simd.go` (AVX2) and `compress_amd64_avx512_simd.go` (AVX-512VL).
     - Deduplicate fused 16 KiB full-buffer pipelines via shared `reduceFullBufferAVX2WithScratch` (AVX2), `reduceFullBufferAVX512WithScratch` (AVX-512), and `reduceSubtree16NEON` (ARM64 NEON).
     - Factor inlineable single-round row helpers (`roundRowAVX`, `roundRowPairAVX2`, `roundRowAVX512`, `roundRowPairAVX512`, `roundRow4AVX512`) and verify via `-gcflags=-m` and `objdump` that all inline cleanly with zero added `CALL`s or spills.
@@ -53,26 +53,26 @@ Focus: eliminate the remaining SIMD kernel regressions, bring WASM SIMD128 up to
 Focus: eliminate O(N) heap allocations and static work imbalance on non-power-of-2 large inputs, eliminate the 16 KiB copy in Bao combined-mode verification/decoding, upgrade Bao parallel scaling, and clean up DRY duplication in `bao/bao.go`.
 
 - [x] **2.1 O(1)-alloc dynamic work-stealing for arbitrary large inputs**
-  - *Files*: `guts/node.go`, `blake3.go`
-  - *Problem*: `sumRootLarge` and `Hasher.compressBuffers` only invoke `guts.CompressEigentree` for exact power-of-2 inputs with `rem == 0`. Any other large input (e.g., 15 MiB, 100 MiB) allocates `make([][8]uint32, numFull)` (~200 KiB at 100 MiB) and runs static `CompressBuffers`.
+  - *Files*: `core/node.go`, `blake3.go`
+  - *Problem*: `sumRootLarge` and `Hasher.compressBuffers` only invoke `core.CompressEigentree` for exact power-of-2 inputs with `rem == 0`. Any other large input (e.g., 15 MiB, 100 MiB) allocates `make([][8]uint32, numFull)` (~200 KiB at 100 MiB) and runs static `CompressBuffers`.
   - *Change*:
-    - Extract a reusable `guts.TreeStack` (54-entry Merkle stack) shared by `Hasher`, `sumRootLarge`, and `bao`.
+    - Extract a reusable `core.TreeStack` (54-entry Merkle stack) shared by `Hasher`, `sumRootLarge`, and `bao`.
     - Decompose any multi-buffer run `p` (`numBufs >= 1`) into its power-of-2 `Eigentrees` and compress each large power-of-2 subtree with `CompressEigentree` (dynamic work-stealing, O(1) pooled slots, zero O(N) `cvs` allocation!).
     - Handle serial small multi-buffer runs (`numBufs <= 7`) cleanly on the stack with zero allocs.
 
 - [x] **2.2 Zero-copy Bao combined-mode 16-chunk subtree verification**
-  - *Files*: `guts/compress.go`, `guts/compress_generic.go`, `guts/compress_nosimd.go`, `guts/compress_amd64_simd.go`, `guts/compress_amd64_avx512_simd.go`, `guts/compress_arm64_simd.go`, `guts/compress_wasm_simd.go`, `bao/bao.go`
-  - *Problem*: `bao.verifySubtree16Group0` copies `16 KiB` (`8 × 2 KiB` strided segments separated by 64-byte parent pre-order headers) into `leafBuf` before calling `guts.CompressChunks`.
+  - *Files*: `core/compress.go`, `core/compress_generic.go`, `core/compress_nosimd.go`, `core/compress_amd64_simd.go`, `core/compress_amd64_avx512_simd.go`, `core/compress_arm64_simd.go`, `core/compress_wasm_simd.go`, `bao/bao.go`
+  - *Problem*: `bao.verifySubtree16Group0` copies `16 KiB` (`8 × 2 KiB` strided segments separated by 64-byte parent pre-order headers) into `leafBuf` before calling `core.CompressChunks`.
   - *Change*:
-    - Add `guts.CompressChunksPtrs` (or `guts.CompressChunksStrided` accepting `*[MaxSIMD][]byte` / precomputed combined offsets) so AVX-512 16-way, AVX2 8-way, NEON 4-way, WASM 4-way, and scalar kernels load directly from the combined encoding buffer with **zero 16 KiB copy**.
+    - Add `core.CompressChunksPtrs` (or `core.CompressChunksStrided` accepting `*[MaxSIMD][]byte` / precomputed combined offsets) so AVX-512 16-way, AVX2 8-way, NEON 4-way, WASM 4-way, and scalar kernels load directly from the combined encoding buffer with **zero 16 KiB copy**.
     - Wire directly into `bao.verifySubtree16Group0` (accelerates both `VerifyBuf` combined and `Decode` combined).
 
 - [x] **2.3 Bao dynamic atomic work-stealing & DRY cleanup**
   - *Files*: `bao/bao.go`, `bao/bao_test.go`
-  - *Problem*: `encodeSliceParallel` and `verifySliceParallel` use static worker assignment capped at 32 leaves; `bao/bao.go` reimplements `bytesToCV` (`guts.BytesToCV`), `matchParent` (16 manual word comparisons), `compressGroup` Merkle stack, `subtreeEncodedSize` inline copies in `ExtractSlice` and `VerifyChunk`, 3 repeated `ioBuf16Pool` Get/Put blocks, and duplicated subtree dispatch in `VerifySlice`/`VerifyChunk`.
+  - *Problem*: `encodeSliceParallel` and `verifySliceParallel` use static worker assignment capped at 32 leaves; `bao/bao.go` reimplements `bytesToCV` (`core.BytesToCV`), `matchParent` (16 manual word comparisons), `compressGroup` Merkle stack, `subtreeEncodedSize` inline copies in `ExtractSlice` and `VerifyChunk`, 3 repeated `ioBuf16Pool` Get/Put blocks, and duplicated subtree dispatch in `VerifySlice`/`VerifyChunk`.
   - *Change*:
-    - Upgrade `encodeSliceParallel` and `verifySliceParallel` to dynamic atomic work-stealing (up to 128 subtrees, cache-line-padded result slots) matching `guts.CompressEigentree`.
-    - Replace `bytesToCV` with `guts.BytesToCV`, simplify `matchParent` using `guts.BytesToCV` / direct `[32]byte` comparison with `guts.CVToBytes`, deduplicate `subtreeEncodedSize` usage in `ExtractSlice` and `VerifyChunk`, consolidate `ioBuf16Pool` lifecycle helpers, and share `TreeStack` in `compressGroup`.
+    - Upgrade `encodeSliceParallel` and `verifySliceParallel` to dynamic atomic work-stealing (up to 128 subtrees, cache-line-padded result slots) matching `core.CompressEigentree`.
+    - Replace `bytesToCV` with `core.BytesToCV`, simplify `matchParent` using `core.BytesToCV` / direct `[32]byte` comparison with `core.CVToBytes`, deduplicate `subtreeEncodedSize` usage in `ExtractSlice` and `VerifyChunk`, consolidate `ioBuf16Pool` lifecycle helpers, and share `TreeStack` in `compressGroup`.
 
 ---
 
@@ -92,11 +92,11 @@ Focus: slash `Hasher`'s memory footprint, eliminate unnecessary intermediate wor
       - `hasherPool` is removed where `TreeStack` eliminates the need for it.
 
 - [x] **3.2 Direct byte-output paths (`Sum512`, `Hasher.Sum`, `DeriveKey`)**
-  - *Files*: `guts/compress.go`, `guts/compress_generic.go`, `guts/compress_nosimd.go`, `guts/compress_amd64_simd.go`, `guts/compress_amd64_avx512_simd.go`, `guts/compress_arm64_simd.go`, `guts/compress_wasm_simd.go`, `blake3.go`
+  - *Files*: `core/compress.go`, `core/compress_generic.go`, `core/compress_nosimd.go`, `core/compress_amd64_simd.go`, `core/compress_amd64_avx512_simd.go`, `core/compress_arm64_simd.go`, `core/compress_wasm_simd.go`, `blake3.go`
   - *Change*:
-    - Add `guts.Sum512BlockInto`, `guts.Sum512Node` (writes 64 bytes directly without intermediate `[16]uint32` → `[64]byte` double copies).
-    - Share a single `writeRootOutput(dst []byte, root guts.Node)` helper between `Hasher.Sum` and `DeriveKey` using `guts.Sum256Node` (`<= 32 B`), `guts.Sum512Node` (`<= 64 B`), and stack `OutputReader` (`> 64 B`).
-    - Use `guts.BytesToCV` in `New` and `guts.PadBlock` in `deriveContextCV`.
+    - Add `core.Sum512BlockInto`, `core.Sum512Node` (writes 64 bytes directly without intermediate `[16]uint32` → `[64]byte` double copies).
+    - Share a single `writeRootOutput(dst []byte, root core.Node)` helper between `Hasher.Sum` and `DeriveKey` using `core.Sum256Node` (`<= 32 B`), `core.Sum512Node` (`<= 64 B`), and stack `OutputReader` (`> 64 B`).
+    - Use `core.BytesToCV` in `New` and `core.PadBlock` in `deriveContextCV`.
 
 - [x] **3.3 Stack-friendly `OutputReader` (`InitXOF`)**
   - *Files*: `blake3.go`
@@ -138,10 +138,10 @@ Focus: provide idiomatic zero-allocation buffer-reuse APIs for Bao and BLAKE3, f
     - `io.ReaderFrom`: `(*Hasher).ReadFrom(r io.Reader) (int64, error)` — reads in pooled `256 KiB` batches so `io.Copy(h, r)` automatically engages multi-core `CompressEigentree` instead of `io.Copy`'s default 32 KiB buffer.
 
 - [x] **4.4 Explicit concurrency control**
-  - *Files*: `guts/node.go`, `blake3.go`, `bao/bao.go`, `blake3_test.go`, `bao/bao_test.go`
+  - *Files*: `core/node.go`, `blake3.go`, `bao/bao.go`, `blake3_test.go`, `bao/bao_test.go`
   - *Problem*: Library auto-parallelizes at `>= 128 KiB` using `runtime.GOMAXPROCS(0)`, with no way for high-concurrency servers (already running 100+ concurrent handlers) to cap per-call fan-out to 1 thread (strict 0-alloc serial) or `N` threads.
   - *Change*:
-    - Add `maxThreads` parameter support in internal parallel dispatch (`guts.CompressEigentreeThreads`, `guts.CompressBuffersThreads`, etc. where `<= 0` means `runtime.GOMAXPROCS(0)` and `1` forces strictly serial 0-alloc execution).
+    - Add `maxThreads` parameter support in internal parallel dispatch (`core.CompressEigentreeThreads`, `core.CompressBuffersThreads`, etc. where `<= 0` means `runtime.GOMAXPROCS(0)` and `1` forces strictly serial 0-alloc execution).
     - Expose clean opt-in APIs:
       - `(*Hasher).SetMaxThreads(n int)` (propagates to `Hasher.Write`, `ReadFrom`, and `XOF`/`InitXOF` reads!)
       - `(*OutputReader).SetMaxThreads(n int)`

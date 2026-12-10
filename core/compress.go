@@ -1,4 +1,4 @@
-package guts
+package core
 
 import "encoding/binary"
 
